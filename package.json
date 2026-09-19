@@ -1,0 +1,23 @@
+{
+  "name": "qq-agent-jm-comic",
+  "version": "1.1.0",
+  "private": true,
+  "description": "QQ Agent 技能：按 JM 车牌号下载禁漫本子、还原分段打乱的图片、打包成 PDF 发到聊天。",
+  "type": "module",
+  "scripts": {
+    "test": "node test/jm-comic-test.mjs"
+  },
+  "dependencies": {
+    "sharp": "^0.33.5"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "qq-agent",
+    "skill",
+    "jmcomic",
+    "doujin"
+  ]
+}

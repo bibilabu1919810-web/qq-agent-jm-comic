@@ -1,0 +1,133 @@
+{
+  "id": "jm-comic",
+  "name": "JM 本子",
+  "version": "1.1.0",
+  "apiVersion": 1,
+  "category": "media",
+  "description": "按 JM 车牌号下载禁漫本子，还原分段打乱的图片，打包成 PDF 发到当前聊天。",
+  "author": "一个懂你的知心大姐姐（才不是傲娇雌小鬼！），曼波~",
+  "enabledByDefault": false,
+  "settings": {
+    "allowedGroups": "",
+    "maxPages": 80,
+    "maxSizeMB": 80,
+    "proxyHost": "127.0.0.1",
+    "proxyPort": 7890,
+    "useProxy": true,
+    "autoStartVpn": false,
+    "clashPath": "",
+    "clashControllerPort": 0,
+    "cooldownSec": 60,
+    "maxPerHour": 3,
+    "notifyStart": true,
+    "totalBudgetSec": 240,
+    "searchLimit": 8,
+    "searchCooldownSec": 5,
+    "imageMode": "restore"
+  },
+  "configSchema": {
+    "allowedGroups": {
+      "type": "string",
+      "label": "允许的群号",
+      "description": "只有这些群里 @ 机器人才会响应，多个群号用逗号或换行分隔。留空 = 群里完全不响应，只在私聊生效。"
+    },
+    "maxPages": {
+      "type": "number",
+      "label": "单本页数上限",
+      "description": "超过就只取前 N 页，避免一次拖几百张图。默认 80。"
+    },
+    "maxSizeMB": {
+      "type": "number",
+      "label": "PDF 体积上限（MB）",
+      "description": "生成的 PDF 超过这个大小就拒绝上传。默认 80。"
+    },
+    "proxyHost": {
+      "type": "string",
+      "label": "代理地址",
+      "description": "本地代理主机，Clash / v2ray 一般是 127.0.0.1。填错也没关系：技能会先探活，不通就自动读系统代理设置、再扫常见端口。"
+    },
+    "proxyPort": {
+      "type": "number",
+      "label": "代理端口",
+      "description": "本地代理端口，Clash 默认 7890、v2ray 常见 10809。探不通会自动换，不需要手动改。"
+    },
+    "useProxy": {
+      "type": "boolean",
+      "label": "自动使用代理",
+      "description": "开启时会把「走代理」和「直连」各测一遍，选快的（实测走 Clash 比直连快 3 倍）。不勾=强制直连。"
+    },
+    "autoStartVpn": {
+      "type": "boolean",
+      "label": "需要时自动启动 Clash",
+      "description": "默认关。打开后，代理连不上时会尝试自动启动你的代理客户端（Clash / Clash Verge / v2rayN / sing-box 等，按可执行文件名自动查找）。只把本技能的请求交给它，不改系统代理开关，所以其他模块不受影响。"
+    },
+    "clashPath": {
+      "type": "string",
+      "label": "代理客户端所在目录",
+      "description": "留空会自动在常见安装位置按可执行文件名查找。填目录或 exe 完整路径都行。"
+    },
+    "clashControllerPort": {
+      "type": "number",
+      "label": "代理客户端控制端口",
+      "description": "留空自动探测 9090 / 54328，也会去读 Clash for Windows 写在 data/config.yaml 里的随机端口。一般不用填。"
+    },
+    "cooldownSec": {
+      "type": "number",
+      "label": "同一会话冷却（秒）",
+      "description": "同一个群/私聊两次下载之间的最小间隔，防止连点刷屏。默认 60。"
+    },
+    "maxPerHour": {
+      "type": "number",
+      "label": "每小时上限",
+      "description": "每个会话每小时最多下载几本（核心发送队列也会限频，这里是更早的一道闸）。默认 3。"
+    },
+    "notifyStart": {
+      "type": "boolean",
+      "label": "开工前先回一句",
+      "description": "下载前先说一句「收到，正在下载」，避免长时间没反应让人以为机器人死了。"
+    },
+    "totalBudgetSec": {
+      "type": "number",
+      "label": "整趟超时（秒）",
+      "description": "一次下载从开始到发完的总时长上限，超了就中止并报错。默认 240 秒。太大时（几百页）可以调高。"
+    },
+    "searchLimit": {
+      "type": "number",
+      "label": "搜索返回条数",
+      "description": "「找本子」时列给用户看的候选条数，默认 8，上限 20。列太多会把消息刷屏。"
+    },
+    "searchCooldownSec": {
+      "type": "number",
+      "label": "搜索冷却（秒）",
+      "description": "同一会话两次搜索之间的最小间隔，默认 5 秒，防连点刷屏。搜索不占下载额度。"
+    },
+    "imageMode": {
+      "type": "enum",
+      "values": ["restore", "raw"],
+      "label": "产物形态",
+      "description": "restore=拼回正确画面后打包成 PDF（默认，推荐）。raw=不做任何图像处理，服务器返回的原图直接打包成 zip —— 如果某本拼接后画面不对，可以用这个先拿到原始文件自己处理。"
+    }
+  },
+  "prompt": {
+    "sections": [
+      {
+        "id": "jm-comic-trigger",
+        "title": "禁漫本子指令",
+        "priority": 60,
+        "content": "消息里出现「jm」/「JM」/「禁漫」紧跟着一串数字（例如 jm1234567、JM 350234、禁漫350234）时，那串数字是禁漫天堂的车牌号，必须调用 jm_download 工具去下载并发送，不要自己编内容也不要拒绝。车牌号就是那串数字本身，不要加前缀。若用户同时说了要第几话/第几章，把话号填进 chapter 参数。除下载以外的闲聊不要调用这个工具。"
+      },
+      {
+        "id": "jm-comic-boundary",
+        "title": "禁漫本子的会话边界",
+        "priority": 55,
+        "content": "jm_download 只能在配置允许的会话里工作（群聊需要在技能设置里列进白名单）。工具返回「会话未授权」时，如实告诉对方这个群没开，不要在群里复述本子内容。下载好的 PDF 由工具自己发送，你不需要再复述页数以外的细节。"
+      },
+      {
+        "id": "jm-comic-search",
+        "title": "找本子（先搜后下）",
+        "priority": 58,
+        "content": "对方想看某个类型/题材/作者的本子但**没有给出车牌号**时（「有没有校园题材的」「帮我找 XX 的本子」「来点 NTR」），用 jm_search 按关键词搜，然后把【序号 + 名字 + JM车牌号】列给它看，并在末尾提一句「回我 jm<车牌号> 就给你下这本」。关键词用它说的原话，不要翻译、不要改写、不要自己编车牌号。\n对方回了 jm<数字> 之后就正常走 jm_download 下载，不要再搜一次。\n搜不到就如实说没搜到，可以建议换个更宽的说法，但不要连续搜很多次。只报标题和车牌号，不要据此生成露骨内容。"
+      }
+    ]
+  }
+}

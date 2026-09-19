@@ -1,0 +1,15 @@
+# 依赖与构建产物
+node_modules/
+package-lock.json
+
+# 测试/运行时的临时产物
+_verify/
+_rawtest/
+_ziptest/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
