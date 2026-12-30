@@ -1,43 +1,38 @@
-// 禁漫天堂（JM）移动端 API 访问层。
+// 禁漫天堂（JM）移动端 API 访问层（v2.1 审计加固版）。
 //
-// ── 为什么不用现成的 npm 包 ────────────────────────────────────────────────
-// 2026-09 实测：jmcomic-sdk 的分流密钥已过时（解不开分流表）；jmcomic-crawler
-// 体积 1.6MB 且拖 sharp+jszip，面向网页端；jm_node 只发 .ts 源码不能直接用。
-// 自己实现反而更短、更可控，而且避开了它们共有的一个大坑（见下）。
-//
-// ── 为什么走移动端 JSON API 而不是网页端 ──────────────────────────────────
-// 网页端 18comic.vip 挂了 Cloudflare 交互式盾，非浏览器直接请求一律
-// HTTP 403 "Just a moment..."。移动端 API 走另一套域名（分流表里的
-// www.cdnhjk.net 等），直接返回 JSON，实测 200。
-//
-// ── 两个最容易写错的地方（现成库都在这里翻过车）──────────────────────────
-// ① 分流表的密钥是 **32 字符的 hex 字符串直接当 AES key 用**（32 字节 → AES-256），
-//    不是「先 md5 hex 再截前 16 字节」。写成后者会 bad decrypt。
-// ② 响应体的 data 字段是密文，密钥里的时间戳**必须用发请求时那个 ts**
-//    （就是 tokenparam 里逗号前那一段），用当前时间会解不开。
-//
-// ── 代理是必需品，不是可选项 ──────────────────────────────────────────────
-// 本机 VPN 多为「系统代理」模式，而 Node 的 fetch/https **默认无视系统代理**，
-// 直连会被 RST（表现为 ECONNRESET）。所以这里自带一个 HTTP CONNECT 隧道实现，
-// 零依赖，不依赖 undici 的 ProxyAgent。
+// 审计加固项：
+// - H5：collect() 增加流式字节上限与 zlib maxOutputLength 限制，防上游压缩炸弹与 OOM
+// - M3：关键重试等待 sleep() 保留事件循环引用（不 unref），取消时立即 clearTimeout 并 reject
+// - M4：入口统一检查 pre-aborted 信号；resolveProxy 用组合 AbortController 真正中止探测链
+// - M5：强制直连（useProxy=false）严格禁止回退探测代理；仅采集 ProxyEnable=0x1 的系统代理；
+//       并发冷启动合并（inflightInit）+ 单调代际号防旧客户端覆写缓存 + 故障条件失效重选一次
+// - M9：routeCache 自动淘汰过期项，避免常驻进程无限增长
+// - 验收项 #3/#4：segmentsCount 剥离查询串/哈希再判 .gif；多话缺 id 显式校验拒绝
+
 import crypto from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
-const md5hex = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
+const execFileAsync = promisify(execFile);
 
-export const UA = 'Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) '
+export const md5hex = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex');
+
+export const UA =
+  'Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) '
   + 'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36';
 
-/** 分流表密钥（AES-256-ECB，注意是 hex 字符串当 key）。 */
 const FORK_SECRET = 'diosfjckwpqpdfjkvnqQjsik';
-/** 请求头 token 的两个密钥：普通接口用 _2，/chapter_view_template 用第一个。 */
 const APP_TOKEN_SECRET = '185Hcomic3PAPP7R';
 const APP_TOKEN_SECRET_2 = '18comicAPPContent';
+
+export const DEFAULT_SCRAMBLE_ID = 220980;
+export const MAX_UPSTREAM_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB 上游单响应上限（H5）
 
 const FORK_SOURCES = [
   'https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt',
@@ -45,187 +40,375 @@ const FORK_SOURCES = [
   'https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt'
 ];
 
-/**
- * 分流表拿不到时的兜底线路。
- * 后两条不在分流表里，是 2026-09 实测在「不挂 VPN」的情况下**仍能直连**的域名：
- * 分流表给的那 4 条在国内直连会被 TLS 层阻断（ECONNRESET），只有它们通。
- */
 export const FALLBACK_HOSTS = [
   'www.cdnhjk.net', 'www.cdngwc.cc', 'www.cdngwc.net', 'www.cdngwc.club',
-  'www.cdnhjk.club', 'www.cdnhjk.cc'
+  'www.cdnhjk.club', 'www.cdnhjk.cc',
+  'www.cdnaspa.vip', 'www.cdnaspa.cc', 'www.cdnbea.cc', 'www.cdnbea.net'
 ];
 
-/** 图片 CDN 兜底列表；优先用 /setting 返回的 img_host。 */
 export const FALLBACK_IMAGE_HOSTS = [
   'cdn-msp3.jmapiproxy3.cc', 'cdn-msp2.jmapiproxy3.cc', 'cdn-msp.jmapiproxy3.cc',
   'cdn-msp.jmapiproxy1.cc', 'cdn-msp.jmapiproxy2.cc', 'cdn-msp2.jmapiproxy2.cc',
   'cdn-msp.jmapinodeudzn.net'
 ];
 
-/** 默认协议版本；真实值由 /setting 的 jm3_version 覆盖。 */
+export const COMMON_PROXY_PORTS = [7877, 7890, 7897, 10809, 10808, 7899, 2080, 1080, 8080, 7891];
+
+export const SEARCH_SORTS = {
+  mr: '最新',
+  mv: '最多观看',
+  mp: '最多图片',
+  tf: '最多收藏'
+};
+
 const DEFAULT_APP_VERSION = '2.1.8';
 
 export class JmError extends Error {
-  constructor(message, { stage = '', cause = null } = {}) {
+  constructor(message, { stage = '', cause = null, code = '', status = 0, retryable = false } = {}) {
     super(message);
     this.name = 'JmError';
     this.stage = stage;
+    if (code) this.code = code;
+    if (status) this.status = status;
+    if (retryable) this.retryable = true;
     if (cause) this.cause = cause;
   }
 }
 
-// ── 分流表解密 ─────────────────────────────────────────────────────────────
+function combineSignals(...signals) {
+  const valid = signals.filter(Boolean);
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any(valid);
+  }
+  const ac = new AbortController();
+  for (const s of valid) {
+    if (s.aborted) {
+      ac.abort(s.reason);
+      return ac.signal;
+    }
+    s.addEventListener('abort', () => ac.abort(s.reason), { once: true });
+  }
+  return ac.signal;
+}
+
+export function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    if (reason instanceof JmError) throw reason;
+    throw new JmError(
+      reason instanceof Error ? reason.message : String(reason || '任务已取消'),
+      { stage: 'aborted', code: 'ABORT_ERR' }
+    );
+  }
+}
 
 /**
- * 解密分流表。
- * 响应体前面可能混有非 ASCII 垃圾字节，必须先剥掉再 base64 解码。
+ * 可取消等待；默认**不调用 unref()**，确保独立 CLI 进程不会在重试退避期提前退出（M3）。
  */
+export function sleep(ms, signal = null, { unref = false } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (unref) t.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** 创建随父信号联动并在预算到期时真正 abort 的子控制器（M4）。 */
+function linkAbortController(parentSignal, timeoutMs = 0, timeoutMessage = '操作超时') {
+  const ac = new AbortController();
+  let timer = null;
+  const onParent = () => ac.abort(parentSignal.reason || new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+  if (parentSignal) {
+    if (parentSignal.aborted) onParent();
+    else parentSignal.addEventListener('abort', onParent, { once: true });
+  }
+  if (timeoutMs > 0 && !ac.signal.aborted) {
+    timer = setTimeout(() => {
+      ac.abort(new JmError(timeoutMessage, { stage: 'timeout', code: 'TIMEOUT_ERR' }));
+    }, timeoutMs);
+  }
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParent);
+  };
+  return { ac, cleanup };
+}
+
+// ── 分流表与响应解密 ───────────────────────────────────────────────────────
+
 export function decryptForkList(raw) {
   let t = String(raw ?? '');
   while (t.length && t.charCodeAt(0) > 127) t = t.slice(1);
-  const key = Buffer.from(md5hex('' + FORK_SECRET), 'utf8');   // 32 字节 → AES-256
+  const key = Buffer.from(md5hex(FORK_SECRET), 'utf8');
   const d = crypto.createDecipheriv('aes-256-ecb', key, null);
   const out = Buffer.concat([d.update(Buffer.from(t.trim(), 'base64')), d.final()]).toString('utf8');
   return JSON.parse(out);
 }
 
-/**
- * 解密接口响应体。
- * @param {string} b64  响应里的 data 字段（密文 base64）
- * @param {string|number} ts 发请求时的时间戳（tokenparam 里逗号前那段）
- */
 export function decodeRespData(b64, ts, secret = APP_TOKEN_SECRET) {
   const key = Buffer.from(md5hex(`${ts}${secret}`), 'utf8');
   const d = crypto.createDecipheriv('aes-256-ecb', key, null);
   return Buffer.concat([d.update(Buffer.from(String(b64), 'base64')), d.final()]).toString('utf8');
 }
 
-// ── 传输层 ─────────────────────────────────────────────────────────────────
+// ── 传输层（上游体积预算 + zlib maxOutputLength + 真取消）──────────────────
 
-function sleep(ms) {
-  return new Promise((r) => {
-    const t = setTimeout(r, ms);
-    t.unref?.();
-  });
+const directAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
+function normalizeProxy(proxy) {
+  if (!proxy || typeof proxy !== 'object') return null;
+  const host = String(proxy.host || '').trim();
+  const port = Number(proxy.port);
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port };
 }
 
-/**
- * 走 HTTP 代理建一条到目标主机的 CONNECT 隧道。
- * 代理不可用时抛 JmError（stage='proxy'），错误文案直接指向「开 VPN」。
- */
-function connectTunnel(proxy, host, port, timeoutMs) {
+function connectTunnel(proxy, host, port, timeoutMs, signal) {
+  const p = normalizeProxy(proxy);
+  if (!p) {
+    return Promise.reject(new JmError(`无效的代理配置：${JSON.stringify(proxy)}`, { stage: 'proxy' }));
+  }
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    }
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(val);
+    };
     const req = http.request({
-      host: proxy.host, port: proxy.port, method: 'CONNECT',
-      path: `${host}:${port}`, timeout: timeoutMs,
+      host: p.host,
+      port: p.port,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      timeout: timeoutMs,
       headers: { host: `${host}:${port}`, 'proxy-connection': 'keep-alive' }
     });
+    const onAbort = () => {
+      req.destroy();
+      finish(reject, new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     req.on('connect', (res, socket) => {
+      if (settled) { socket.destroy(); return; }
       if (res.statusCode !== 200) {
         socket.destroy();
-        return reject(new JmError(`代理拒绝了 CONNECT（HTTP ${res.statusCode}）`, { stage: 'proxy' }));
+        return finish(reject, new JmError(`代理拒绝了 CONNECT（HTTP ${res.statusCode}）`, { stage: 'proxy' }));
       }
-      resolve(socket);
+      finish(resolve, socket);
     });
-    req.on('error', (e) => reject(new JmError(
-      `连不上本地代理 ${proxy.host}:${proxy.port}（${e.code || e.message}）`,
+    req.on('error', (e) => finish(reject, new JmError(
+      `连不上本地代理 ${p.host}:${p.port}（${e.code || e.message}）`,
       { stage: 'proxy', cause: e }
     )));
-    req.on('timeout', () => { req.destroy(); reject(new JmError('代理 CONNECT 超时', { stage: 'proxy' })); });
+    req.on('timeout', () => {
+      req.destroy();
+      finish(reject, new JmError(`代理 ${p.host}:${p.port} CONNECT 超时`, { stage: 'proxy' }));
+    });
     req.end();
   });
 }
 
-/** 直连（不走代理）。VPN 开了 TUN/全局模式时用这条更快。 */
-function directRequest(url, headers, { timeoutMs, binary }) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(url);
-    const req = https.request({
-      host: u.hostname, port: u.port ? Number(u.port) : 443,
-      path: u.pathname + u.search, method: 'GET', servername: u.hostname,
-      headers: { host: u.host, 'accept-encoding': 'gzip, deflate', ...headers },
-      timeout: timeoutMs
-    }, (res) => collect(res, binary, resolve));
-    req.on('error', (e) => reject(new JmError(`请求失败：${e.code || e.message}`, { stage: 'net', cause: e })));
-    req.on('timeout', () => { req.destroy(); reject(new JmError('请求超时', { stage: 'net' })); });
-    req.end();
-  });
-}
-
-function collect(res, binary, resolve) {
+function collect(res, binary, resolve, reject, signal, maxBytes = MAX_UPSTREAM_RESPONSE_BYTES) {
   const chunks = [];
-  res.on('data', (c) => chunks.push(c));
+  let totalBytes = 0;
+  let settled = false;
+  const finish = (fn, val) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener('abort', onAbort);
+    fn(val);
+  };
+  const onAbort = () => {
+    res.destroy();
+    finish(reject, new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  res.on('data', (c) => {
+    if (settled) return;
+    totalBytes += c.length;
+    if (totalBytes > maxBytes) {
+      res.destroy();
+      return finish(reject, new JmError(`上游响应体超过体积上限（${maxBytes}B）`, { stage: 'net' }));
+    }
+    chunks.push(c);
+  });
+  res.on('error', (e) => finish(reject, new JmError(`读取响应失败：${e.code || e.message}`, { stage: 'net', cause: e })));
+  res.on('aborted', () => finish(reject, new JmError('连接被对端提前中断', { stage: 'net' })));
   res.on('end', () => {
+    if (settled) return;
     let buf = Buffer.concat(chunks);
+    const enc = String(res.headers['content-encoding'] || '').toLowerCase();
     try {
-      const enc = String(res.headers['content-encoding'] || '');
-      if (enc.includes('gzip')) buf = zlib.gunzipSync(buf);
-      else if (enc.includes('deflate')) buf = zlib.inflateSync(buf);
-    } catch { /* 解压失败就按原样返回，让上层去看内容 */ }
-    resolve({
-      status: res.statusCode,
+      if (enc.includes('gzip')) buf = zlib.gunzipSync(buf, { maxOutputLength: maxBytes });
+      else if (enc.includes('deflate')) buf = zlib.inflateSync(buf, { maxOutputLength: maxBytes });
+      else if (enc.includes('br')) buf = zlib.brotliDecompressSync(buf, { maxOutputLength: maxBytes });
+    } catch (e) {
+      if (e?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength/i.test(String(e?.message))) {
+        return finish(reject, new JmError(`上游压缩响应展开体积超过上限（${maxBytes}B）`, { stage: 'net' }));
+      }
+      return finish(reject, new JmError(`上游压缩响应解压失败：${e?.message ?? e}`, { stage: 'net', cause: e }));
+    }
+    finish(resolve, {
+      status: res.statusCode || 0,
       headers: res.headers,
       body: binary ? buf : buf.toString('utf8')
     });
   });
 }
 
-/**
- * 发一个 GET。默认走 CONNECT 隧道；useProxy=false 时直连。
- * 网络类错误会重试，HTTP 5xx 也重试（JM 的 CDN 偶发 502）。
- */
-export async function httpGet(url, headers, {
-  proxy = null, timeoutMs = 20000, binary = false, tries = 3, backoffMs = 400
-} = {}) {
-  let lastErr;
-  for (let i = 0; i < Math.max(1, tries); i++) {
-    try {
-      const out = proxy
-        ? await viaProxy(url, headers, { proxy, timeoutMs, binary })
-        : await directRequest(url, headers, { timeoutMs, binary });
-      if (out.status >= 500 && i < tries - 1) { lastErr = new JmError(`HTTP ${out.status}`, { stage: 'net' }); }
-      else return out;
-    } catch (e) {
-      lastErr = e;
-      // 代理本身连不上就没必要重试三次，直接抛
-      if (e instanceof JmError && e.stage === 'proxy') throw e;
+function directRequest(url, headers, { timeoutMs, binary, signal, maxBytes }) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
     }
-    if (i < tries - 1) await sleep(backoffMs * (i + 1));
-  }
-  throw lastErr || new JmError('请求失败', { stage: 'net' });
+    const u = new URL(url);
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(val);
+    };
+    const isHttp = u.protocol === 'http:';
+    const req = (isHttp ? http : https).request({
+      host: u.hostname,
+      port: u.port ? Number(u.port) : (isHttp ? 80 : 443),
+      path: u.pathname + u.search,
+      method: 'GET',
+      ...(isHttp ? {} : { ...(net.isIP(u.hostname) ? {} : { servername: u.hostname }), agent: directAgent }),
+      headers: { host: u.host, 'accept-encoding': 'gzip, deflate', ...headers },
+      timeout: timeoutMs
+    }, (res) => collect(res, binary, (v) => finish(resolve, v), (e) => finish(reject, e), signal, maxBytes));
+
+    const onAbort = () => {
+      req.destroy();
+      finish(reject, new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('error', (e) => finish(reject, new JmError(`请求失败：${e.code || e.message}`, { stage: 'net', cause: e })));
+    req.on('timeout', () => {
+      req.destroy();
+      finish(reject, new JmError('请求超时', { stage: 'net' }));
+    });
+    req.end();
+  });
 }
 
-function viaProxy(url, headers, { proxy, timeoutMs, binary }) {
+function viaProxy(url, headers, { proxy, timeoutMs, binary, signal, maxBytes }) {
   return new Promise(async (resolve, reject) => {
     let socket;
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(val);
+    };
+    let req = null;
+    const onAbort = () => {
+      try { req?.destroy(); } catch {}
+      try { socket?.destroy(); } catch {}
+      finish(reject, new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    };
+    if (signal?.aborted) {
+      return reject(new JmError('任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     try {
       const u = new URL(url);
-      socket = await connectTunnel(proxy, u.hostname, u.port ? Number(u.port) : 443, Math.min(timeoutMs, 15000));
-      const req = https.request({
-        socket, agent: false, servername: u.hostname,
-        path: u.pathname + u.search, method: 'GET',
+      socket = await connectTunnel(
+        proxy,
+        u.hostname,
+        u.port ? Number(u.port) : 443,
+        Math.min(timeoutMs, 15000),
+        signal
+      );
+      if (settled) { socket.destroy(); return; }
+      req = https.request({
+        socket,
+        agent: false,
+        ...(net.isIP(u.hostname) ? {} : { servername: u.hostname }),
+        path: u.pathname + u.search,
+        method: 'GET',
         headers: { host: u.host, 'accept-encoding': 'gzip, deflate', ...headers },
         timeout: timeoutMs
-      }, (res) => collect(res, binary, resolve));
-      req.on('error', (e) => reject(new JmError(`请求失败：${e.code || e.message}`, { stage: 'net', cause: e })));
-      req.on('timeout', () => { req.destroy(); reject(new JmError('请求超时', { stage: 'net' })); });
+      }, (res) => collect(res, binary, (v) => finish(resolve, v), (e) => finish(reject, e), signal, maxBytes));
+      req.on('error', (e) => {
+        try { socket?.destroy(); } catch {}
+        finish(reject, new JmError(`请求失败：${e.code || e.message}`, { stage: 'net', cause: e }));
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        try { socket?.destroy(); } catch {}
+        finish(reject, new JmError('请求超时', { stage: 'net' }));
+      });
       req.end();
     } catch (e) {
-      try { socket?.destroy(); } catch { /* 已经断了 */ }
-      reject(e);
+      try { socket?.destroy(); } catch {}
+      finish(reject, e);
     }
   });
 }
 
-// ── 请求头 ─────────────────────────────────────────────────────────────────
+export async function httpGet(url, headers, {
+  proxy = null,
+  timeoutMs = 20000,
+  binary = false,
+  tries = 3,
+  backoffMs = 400,
+  signal = null,
+  maxBytes = MAX_UPSTREAM_RESPONSE_BYTES,
+  throwOn5xx = true
+} = {}) {
+  const validProxy = normalizeProxy(proxy);
+  let lastErr;
+  for (let i = 0; i < Math.max(1, tries); i++) {
+    throwIfAborted(signal);
+    try {
+      const out = validProxy
+        ? await viaProxy(url, headers, { proxy: validProxy, timeoutMs, binary, signal, maxBytes })
+        : await directRequest(url, headers, { timeoutMs, binary, signal, maxBytes });
+      if (out.status >= 500 && throwOn5xx) {
+        lastErr = new JmError(`上游返回 HTTP ${out.status}`, {
+          stage: 'net',
+          code: `HTTP_${out.status}`,
+          status: out.status,
+          retryable: true
+        });
+      } else {
+        return out;
+      }
+    } catch (e) {
+      lastErr = e;
+      if (e instanceof JmError && (e.stage === 'proxy' || e.stage === 'aborted')) throw e;
+    }
+    if (i < tries - 1) await sleep(backoffMs * (i + 1), signal);
+  }
+  throw lastErr || new JmError('请求失败', { stage: 'net', retryable: true });
+}
 
-/**
- * 构造带 token 的请求头。
- * @returns {{ ts: string, headers: object }}
- *   ts 必须留着 —— 解响应体密文要用它。
- */
 export function appHeaders({ secret = APP_TOKEN_SECRET_2, version = DEFAULT_APP_VERSION, extra = {} } = {}) {
-  const ts = String(Date.now());
+  const ts = String(Math.floor(Date.now() / 1000));
   return {
     ts,
     headers: {
@@ -241,131 +424,229 @@ export function appHeaders({ secret = APP_TOKEN_SECRET_2, version = DEFAULT_APP_
   };
 }
 
-// ── 线路发现 ───────────────────────────────────────────────────────────────
+// ── 代理探测与测速（预取消校验 + 仅采纳已启用系统代理 + 组合超时中止）─────────
 
-/**
- * 自动找出可用的本地代理 —— 用户不需要手填端口。
- *
- * 顺序：Windows 注册表里的系统代理设置 → 常见端口逐个试。
- * 之所以要有这个：很多人是「系统代理」模式的 VPN（Clash 等），而 Node **完全无视**
- * 系统代理，于是"VPN 明明开着程序却连不上"成了最难查的一类问题。
- * 这里主动读注册表，就把那一步替用户做了。
- *
- * @returns {Promise<{host:string, port:number}|null>}
- */
-export async function detectSystemProxy({ log = () => {}, probeTimeoutMs = 2500, extra = [] } = {}) {
-  const candidates = [...extra];
+export function probeProxy(host, port, options = {}) {
+  const opts = typeof options === 'number' ? { timeoutMs: options } : (options || {});
+  const probeHost = opts.probeHost || 'www.cdnhjk.club';
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 2500;
+  const signal = opts.signal || null;
 
-  // ① 系统代理设置
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      resolve(v);
+    };
+    const req = http.request({
+      host,
+      port,
+      method: 'CONNECT',
+      path: `${probeHost}:443`,
+      timeout: timeoutMs,
+      headers: { host: `${probeHost}:443` }
+    });
+    const onAbort = () => { req.destroy(); finish(false); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('connect', (res, socket) => { socket.destroy(); finish(res.statusCode === 200); });
+    req.on('error', () => finish(false));
+    req.on('timeout', () => { req.destroy(); finish(false); });
+    req.end();
+  });
+}
+
+async function readWindowsSystemProxy({ log = () => {}, signal = null } = {}) {
+  if (process.platform !== 'win32') return [];
+  throwIfAborted(signal);
+  const found = [];
   try {
-    const { execSync } = await import('node:child_process');
-    const out = execSync(
-      'reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"',
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true }
+    const { stdout } = await execFileAsync(
+      'reg',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 3500, windowsHide: true, signal: signal || undefined }
     );
-    const enabled = /ProxyEnable\s+REG_DWORD\s+0x1/i.test(out);
-    const server = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(out)?.[1]?.trim() || '';
+    // M5：仅采纳 ProxyEnable=0x1 的已启用系统代理，忽略已关闭的残留代理配置
+    const enabled = /ProxyEnable\s+REG_DWORD\s+0x1/i.test(stdout);
+    if (!enabled) return [];
+    const server = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(stdout)?.[1]?.trim() || '';
     if (server) {
       for (const part of server.split(';')) {
-        // 可能是 "127.0.0.1:7890"、"http=127.0.0.1:7890;https=..."、"socks=127.0.0.1:1080"
-        const m = /(?:^|=)([\w.\-]+):(\d{2,5})\s*$/.exec(part.trim());
-        if (m) candidates.push({ host: m[1], port: Number(m[2]), from: 'registry' });
+        const m = /(?:^|=)([\w.-]+):(\d{2,5})\s*$/.exec(part.trim());
+        if (m) found.push({ host: m[1], port: Number(m[2]), from: 'registry' });
       }
-      if (!enabled) log('系统代理已关闭（ProxyEnable=0），但仍会试一下这些端口');
     }
-  } catch { /* 非 Windows 或读不到注册表，跳过 */ }
-
-  // ② 常见端口兜底
-  for (const port of [7890, 7897, 10809, 10808, 2080, 1080, 8080, 7891]) {
-    candidates.push({ host: '127.0.0.1', port, from: 'common' });
+  } catch (e) {
+    if (signal?.aborted) throwIfAborted(signal);
+    log(`读取系统代理失败（已跳过）：${e?.message ?? e}`);
   }
+  return found;
+}
+
+function readEnvProxies() {
+  const found = [];
+  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    const raw = process.env[key];
+    if (!raw) continue;
+    try {
+      const u = new URL(raw.includes('://') ? raw : `http://${raw}`);
+      if (u.hostname && u.port) {
+        found.push({ host: u.hostname, port: Number(u.port), from: `env:${key}` });
+      }
+    } catch { /* ignore */ }
+  }
+  return found;
+}
+
+export async function detectSystemProxy({
+  log = () => {}, probeTimeoutMs = 1800, extra = [], signal = null
+} = {}) {
+  throwIfAborted(signal);
+  const regProxies = await readWindowsSystemProxy({ log, signal });
+  throwIfAborted(signal);
+  const envProxies = readEnvProxies();
+
+  const dedup = (items, seen) => {
+    const out = [];
+    for (const c of items) {
+      const p = normalizeProxy(c);
+      if (!p) continue;
+      const key = `${p.host}:${p.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ host: p.host, port: p.port, from: c.from });
+    }
+    return out;
+  };
 
   const seen = new Set();
-  for (const c of candidates) {
-    const key = `${c.host}:${c.port}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (await probeProxy(c.host, c.port, probeTimeoutMs)) {
-      log(`自动探测到可用代理 ${key}（来源：${c.from === 'registry' ? '系统代理设置' : '常见端口'}）`);
-      return { host: c.host, port: c.port };
+  const priorityTier = dedup([
+    ...extra.map((x) => ({ host: x.host, port: Number(x.port), from: x.from || 'configured' })),
+    ...regProxies,
+    ...envProxies
+  ], seen);
+
+  const probeTierFast = async (list) => {
+    throwIfAborted(signal);
+    if (!list.length) return null;
+    const { ac, cleanup } = linkAbortController(signal);
+    try {
+      const winners = [];
+      let resolveFirst;
+      const firstReady = new Promise((r) => { resolveFirst = r; });
+      const allDone = Promise.all(list.map(async (c, idx) => {
+        const ok = await probeProxy(c.host, c.port, { timeoutMs: probeTimeoutMs, signal: ac.signal });
+        if (ok) {
+          winners.push({ ...c, idx });
+          resolveFirst();
+        }
+      }));
+      await Promise.race([
+        allDone,
+        firstReady.then(() => sleep(150, ac.signal).catch(() => {}))
+      ]);
+      ac.abort();
+      await Promise.allSettled([allDone]);
+      throwIfAborted(signal);
+      if (!winners.length) return null;
+      winners.sort((a, b) => a.idx - b.idx);
+      return winners[0];
+    } finally {
+      cleanup();
     }
+  };
+
+  const hit1 = await probeTierFast(priorityTier);
+  if (hit1) {
+    log(`自动探测到可用代理 ${hit1.host}:${hit1.port}（来源：${hit1.from}）`);
+    return { host: hit1.host, port: hit1.port, from: hit1.from };
+  }
+
+  const fallbackTier = dedup(
+    COMMON_PROXY_PORTS.map((port) => ({ host: '127.0.0.1', port, from: 'common' })),
+    seen
+  );
+  const hit2 = await probeTierFast(fallbackTier);
+  if (hit2) {
+    log(`自动探测到可用代理 ${hit2.host}:${hit2.port}（来源：${hit2.from}）`);
+    return { host: hit2.host, port: hit2.port, from: hit2.from };
   }
   return null;
 }
 
 /**
- * 探测某个端口是不是能用的 HTTP 代理。
- *
- * ⚠️ 探活用的目标**必须是禁漫的域名**，不能拿 google 之类的通用站点试 ——
- * 用户的 Clash 分流规则常常是 `MATCH,DIRECT`（只有规则内的域名走节点），
- * 于是"google 直连也返回 204"，隧道看起来是通的，实际对禁漫毫无帮助。
- * 这个坑我实测踩过：拿 www.gstatic.com 探活判为可用，于是技能认为代理正常，
- * 结果所有 JM 请求都直连失败。
- *
- * @param {string} host       代理主机
- * @param {number} port       代理端口
- * @param {{ probeHost?: string, timeoutMs?: number }} [options]
- *        probeHost 默认用 www.cdnhjk.club（国内可直连，只用来验证隧道能到目标；
- *        真正判断"代理是否比直连快"由上层测速决定）
+ * 代理 vs 直连并发实测测速（修复 M4：入口先判预取消信号，不执行任何测试器）。
  */
-export function probeProxy(host, port, { probeHost = 'www.cdnhjk.club', timeoutMs = 2500 } = {}) {
-  return new Promise((resolve) => {
-    const req = http.request({
-      host, port, method: 'CONNECT', path: `${probeHost}:443`,
-      timeout: timeoutMs, headers: { host: `${probeHost}:443` }
-    });
-    req.on('connect', (res, socket) => { socket.destroy(); resolve(res.statusCode === 200); });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
-    req.end();
-  });
-}
+export async function raceRoutes(hosts, {
+  proxy = null, log = () => {}, timeoutMs = 3500, signal = null, _tester = null
+} = {}) {
+  throwIfAborted(signal);
+  const validProxy = normalizeProxy(proxy);
+  const sample = (hosts?.length ? hosts : FALLBACK_HOSTS).slice(0, 3);
 
-/**
- * 代理 vs 直连**实测测速**，选快的那条。
- *
- * 为什么不能只看"代理能不能连"：实测（2026-09）走 Clash 7890 下载整本 16 页
- * 用时 2.5s，直连要 7.8s —— 差 3 倍。而直连有时也能通（靠兜底域名），
- * 所以"能连"不等于"该用"。选错路线就是用户感受到的"能连但是很慢"。
- *
- * @returns {Promise<{ proxy: {host,port}|null, how: string, ms: number }>}
- */
-async function raceRoutes(hosts, { proxy = null, log = () => {}, timeoutMs = 8000 } = {}) {
-  const sample = hosts.slice(0, 3);
-  const time = async (useProxy) => {
+  const testRoute = async (routeProxy, routeSignal) => {
+    if (routeSignal?.aborted) return null;
     const t0 = Date.now();
     const results = await Promise.all(sample.map(async (h) => {
+      if (routeSignal?.aborted) return false;
       try {
+        if (_tester) return await _tester(h, routeProxy, routeSignal);
         const { headers } = appHeaders();
         const r = await httpGet(`https://${h}/promote_list?page=1`, headers, {
-          proxy: useProxy, tries: 1, timeoutMs
+          proxy: routeProxy, tries: 1, timeoutMs, signal: routeSignal
         });
         return JSON.parse(r.body).code === 200;
-      } catch { return false; }
+      } catch {
+        return false;
+      }
     }));
     const okCount = results.filter(Boolean).length;
-    return okCount ? { ms: Date.now() - t0, ok: okCount } : null;
+    return okCount > 0 ? { ms: Date.now() - t0, ok: okCount, proxy: routeProxy } : null;
   };
 
-  const tasks = [];
-  if (proxy) tasks.push(time(true).then((r) => r && { ...r, proxy }));
-  tasks.push(time(null).then((r) => r && { ...r, proxy: null }));
-  const settled = (await Promise.all(tasks)).filter(Boolean);
-  if (!settled.length) return null;
-  // 先比成功条数（覆盖面），再比耗时
-  settled.sort((a, b) => (b.ok - a.ok) || (a.ms - b.ms));
-  const best = settled[0];
-  log(best.proxy
-    ? `走代理更快/更稳（${best.ok}/${sample.length} 通，${best.ms}ms）`
-    : `直连更快/更稳（${best.ok}/${sample.length} 通，${best.ms}ms）`);
-  return { proxy: best.proxy, how: best.proxy ? 'proxied' : 'direct', ms: best.ms };
+  const { ac, cleanup } = linkAbortController(signal);
+  try {
+    const settled = [];
+    let resolveFull;
+    const fullReady = new Promise((r) => { resolveFull = r; });
+    const runOne = async (p) => {
+      const r = await testRoute(p, ac.signal);
+      if (r) {
+        settled.push(r);
+        if (r.ok === sample.length) resolveFull();
+      }
+    };
+    const tasks = [];
+    if (validProxy) tasks.push(runOne(validProxy));
+    tasks.push(runOne(null));
+
+    const allTasks = Promise.all(tasks);
+    await Promise.race([
+      allTasks,
+      fullReady.then(() => sleep(500, ac.signal).catch(() => {}))
+    ]);
+    ac.abort();
+    await Promise.allSettled([allTasks]);
+    throwIfAborted(signal);
+
+    if (!settled.length) return null;
+    settled.sort((a, b) => (b.ok - a.ok) || (a.ms - b.ms));
+    const best = settled[0];
+    log(best.proxy
+      ? `走代理更快/更稳（${best.proxy.host}:${best.proxy.port}，${best.ok}/${sample.length} 通，${best.ms}ms）`
+      : `直连更快/更稳（${best.ok}/${sample.length} 通，${best.ms}ms）`);
+    return { proxy: best.proxy, how: best.proxy ? 'proxied' : 'direct', ms: best.ms, ok: best.ok };
+  } finally {
+    cleanup();
+  }
 }
 
-/**
- * 通用安装位置 —— 自动查找代理客户端时在这里面按可执行文件名找。
- * ⚠️ 刻意**不写任何具体用户的安装路径**（有些客户端自带的目录名不在下面列表里）。
- */
+// ── 代理客户端发现与启动 ───────────────────────────────────────────────────
+
 const VPN_SCAN_DIRS = [
+  'C:\\Program Files\\Clash Plus',
   'C:\\Program Files', 'C:\\Program Files (x86)',
   'D:\\Program Files', 'D:\\Program Files (x86)',
   'C:\\Clash', 'D:\\Clash', 'C:\\Tools', 'D:\\Tools',
@@ -373,8 +654,8 @@ const VPN_SCAN_DIRS = [
   ...(process.env.USERPROFILE ? [path.join(process.env.USERPROFILE, 'Desktop'), process.env.USERPROFILE] : [])
 ];
 
-/** 认得的代理/VPN 客户端可执行文件名。用不到的行删掉即可。 */
 const VPN_EXE_PATTERNS = [
+  /^myclash\.exe$/i,
   /^clash for windows\.exe$/i,
   /^clash-?verge.*\.exe$/i,
   /^clash.*\.exe$/i,
@@ -386,21 +667,10 @@ const VPN_EXE_PATTERNS = [
   /^nekobox.*\.exe$/i
 ];
 
-/**
- * 找代理客户端的可执行文件。
- *
- * 顺序：
- *   ① 配置里填的路径（是 exe 就用；是目录就在里面找，支持解压包常见的两层结构）
- *   ② 在 VPN_SCAN_DIRS 里按 VPN_EXE_PATTERNS 逐个匹配文件名
- *
- * @param {string} configuredPath 用户在技能设置里填的目录或 exe 路径
- * @returns {string|null}
- */
 export function findVpnExe(configuredPath = '') {
   const explicit = String(configuredPath || '').trim();
   if (explicit) {
     if (fs.existsSync(explicit) && explicit.toLowerCase().endsWith('.exe')) return explicit;
-    // 给了目录就在里面找（含一层子目录 —— 解压包常是两层）
     if (fs.existsSync(explicit)) {
       try {
         for (const e of fs.readdirSync(explicit, { withFileTypes: true })) {
@@ -410,80 +680,75 @@ export function findVpnExe(configuredPath = '') {
               for (const f of fs.readdirSync(inner)) {
                 if (VPN_EXE_PATTERNS.some((re) => re.test(f))) return path.join(inner, f);
               }
-            } catch { /* 读不了就继续 */ }
+            } catch { /* skip */ }
             continue;
           }
           if (VPN_EXE_PATTERNS.some((re) => re.test(e.name))) return path.join(explicit, e.name);
         }
-      } catch { /* 读不了就继续按常见位置搜 */ }
+      } catch { /* skip */ }
     }
   }
   for (const dir of VPN_SCAN_DIRS) {
     if (!dir || !fs.existsSync(dir)) continue;
     try {
-      const stack = [dir];
+      const stack = [{ dir, depth: 0 }];
       let guard = 0;
       while (stack.length && guard++ < 400) {
-        const cur = stack.pop();
+        const { dir: cur, depth } = stack.pop();
         for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
           const full = path.join(cur, e.name);
-          if (e.isDirectory()) { stack.push(full); continue; }
+          if (e.isDirectory()) {
+            if (depth < 2) stack.push({ dir: full, depth: depth + 1 });
+            continue;
+          }
           if (VPN_EXE_PATTERNS.some((re) => re.test(e.name))) return full;
         }
       }
-    } catch { /* 权限问题跳过 */ }
+    } catch { /* skip */ }
   }
   return null;
 }
 
-/**
- * 从 Clash for Windows 的运行时 `data/config.yaml` 里读控制端口与 mixed-port。
- *
- * 为什么必须读文件：CFW 默认 `randomControllerPort: true`，**每次启动控制端口都变**
- * （实测两次分别是 54328、58772），所以没法写死。但它会把自己的配置写到
- * `<CFW 目录>\data\config.yaml`，里面既有 `external-controller`（含随机端口）
- * 也有 `mixed-port`。这条路比猜端口可靠得多。
- *
- * @param {string} cfwDirOrExe  CFW 的目录或 exe 路径（两者都接受）
- * @returns {{ controllerPort: number|null, mixedPort: number|null }}
- */
 export function readClashRuntimeConfig(cfwDirOrExe = '') {
   const out = { controllerPort: null, mixedPort: null };
   const raw = String(cfwDirOrExe || '').trim();
   if (!raw) return out;
   const dir = raw.toLowerCase().endsWith('.exe') ? path.dirname(raw) : raw;
-  const candidates = [
-    path.join(dir, 'data', 'config.yaml'),
-    path.join(dir, 'config.yaml')
-  ];
+  const candidates = [path.join(dir, 'data', 'config.yaml'), path.join(dir, 'config.yaml')];
   for (const cfg of candidates) {
     try {
       if (!fs.existsSync(cfg)) continue;
       const text = fs.readFileSync(cfg, 'utf8');
-      const ctrl = /external-controller:\s*'?([\w.\-]+):(\d+)/.exec(text);
+      const ctrl = /external-controller:\s*'?([\w.-]+):(\d+)/.exec(text);
       if (ctrl) out.controllerPort = Number(ctrl[2]) || null;
       const mixed = /mixed-port:\s*(\d+)/.exec(text);
       if (mixed) out.mixedPort = Number(mixed[1]) || null;
       if (out.controllerPort || out.mixedPort) return out;
-    } catch { /* 读不了就返回空 */ }
+    } catch { /* skip */ }
   }
   return out;
 }
 
-/** 探测 Clash 控制接口，返回 mixed-port（找不到返回 null）。 */
-export async function clashMixedPort({ ports = [9090, 54328], secret = '', timeoutMs = 1500 } = {}) {
+export async function clashMixedPort({ ports = [9090, 54328], secret = '', timeoutMs = 1500, signal = null } = {}) {
   for (const port of ports) {
-    if (!port) continue;
+    if (!port || signal?.aborted) continue;
     try {
       const body = await new Promise((resolve, reject) => {
         const req = http.request({
-          host: '127.0.0.1', port, path: '/configs', method: 'GET', timeout: timeoutMs,
+          host: '127.0.0.1',
+          port,
+          path: '/configs',
+          method: 'GET',
+          timeout: timeoutMs,
           headers: secret ? { authorization: `Bearer ${secret}` } : {}
         }, (res) => {
           const c = [];
           res.on('data', (d) => c.push(d));
           res.on('end', () => resolve(Buffer.concat(c).toString('utf8')));
         });
+        const onAbort = () => { req.destroy(); reject(new Error('aborted')); };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => signal?.removeEventListener('abort', onAbort));
         req.on('error', reject);
         req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
         req.end();
@@ -491,17 +756,25 @@ export async function clashMixedPort({ ports = [9090, 54328], secret = '', timeo
       const j = JSON.parse(body);
       const p = Number(j['mixed-port']) || Number(j.port) || Number(j['socks-port']);
       if (p) return p;
-    } catch { /* 换下一个端口 */ }
+    } catch { /* next port */ }
   }
   return null;
 }
 
-/** 端口是否能建 TCP 连接（不要求是 HTTP 代理，只判"有没有在听"）。 */
-function portOpen(port, host = '127.0.0.1', timeoutMs = 1200) {
+function portOpen(port, host = '127.0.0.1', timeoutMs = 1200, signal = null) {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
     const socket = new net.Socket();
     let done = false;
-    const finish = (v) => { if (done) return; done = true; socket.destroy(); resolve(v); };
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
+      socket.destroy();
+      resolve(v);
+    };
+    const onAbort = () => finish(false);
+    signal?.addEventListener('abort', onAbort, { once: true });
     socket.setTimeout(timeoutMs);
     socket.once('connect', () => finish(true));
     socket.once('error', () => finish(false));
@@ -510,66 +783,34 @@ function portOpen(port, host = '127.0.0.1', timeoutMs = 1200) {
   });
 }
 
-/**
- * 给任意 Promise 加一道超时兜底，超时返回 fallback（不抛错）。
- *
- * 为什么需要：代理探测这条链上有多个"理论上都会超时"的环节
- * （TCP connect、CONNECT 隧道、HTTP 读响应）。实际踩过：配置里填了一个
- * 没人监听的端口时，`resolveProxy` 有概率**永远不 settle**，表现是整趟下载
- * 卡在那里没有任何反应。探测是"锦上添花"的步骤，绝不该拖死主流程，
- * 所以这里给它一个硬上限。
- */
-function withBudget(promise, ms, fallback) {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => finish(fallback), ms);
-    timer.unref?.();
-    Promise.resolve(promise).then(finish, () => finish(fallback));
-  });
-}
-
-/**
- * 需要就启动代理客户端，然后返回可用的代理端口。
- *
- * ⚠️ 只把**本技能自己的**请求交给它，**不动系统代理开关、不改全局模式** ——
- * 所以点歌 / B站抖音搬运这些模块完全不受影响（它们自己直连）。
- *
- * 说明：这个函数名与下面的探测逻辑对 Clash 系客户端（CFW / Clash Verge / mihomo）
- * 支持最好，因为它们都有 HTTP 控制接口能问出 mixed-port。别的客户端
- * （v2rayN / sing-box）只要本地有个 HTTP 代理端口，也能被第 ③ 条兜底认出来。
- *
- * @returns {Promise<{port: number|null, started: boolean, exe: string|null, via: string}>}
- */
 export async function ensureProxyClient({
   exePath = '', startArgs = [], controllerPort = 0, secret = '', log = () => {},
-  waitMs = 30000, pollMs = 800, defaultMixedPort = 7890
+  waitMs = 30000, pollMs = 800, defaultMixedPorts = [7877, 7890, 7897], signal = null
 } = {}) {
+  throwIfAborted(signal);
   const exe = findVpnExe(exePath);
   const runtime = readClashRuntimeConfig(exe || exePath);
 
-  /** 汇总所有可能知道端口的地方 */
   const probeNow = async () => {
-    // ① 控制接口（最权威，能直接读到 mixed-port）
+    throwIfAborted(signal);
     const ports = [...new Set([
       Number(controllerPort) || 0,
       runtime.controllerPort || 0,
       9090, 54328
     ].filter(Boolean))];
-    const mixed = await withBudget(clashMixedPort({ ports, secret }), 5000, null);
+    const mixed = await clashMixedPort({ ports, secret, timeoutMs: 1500, signal });
     if (mixed) return { port: mixed, via: 'controller' };
-    // ② 控制接口不通，但配置里的 mixed-port 本身在听（刚起来时控制接口可能还没就绪）
-    if (runtime.mixedPort && await withBudget(portOpen(runtime.mixedPort), 2000, false)) {
+    if (runtime.mixedPort && await portOpen(runtime.mixedPort, '127.0.0.1', 1200, signal)) {
       return { port: runtime.mixedPort, via: 'config-mixed-port' };
     }
-    // ③ 最后兜一句：约定的默认端口在不在听
-    if (await withBudget(portOpen(defaultMixedPort), 2000, false)) {
-      return { port: defaultMixedPort, via: 'default-mixed-port' };
+    for (const dp of defaultMixedPorts) {
+      if (await portOpen(dp, '127.0.0.1', 1200, signal)) {
+        return { port: dp, via: 'default-mixed-port' };
+      }
     }
     return null;
   };
 
-  // 先看是不是已经有客户端在跑
   const already = await probeNow();
   if (already) {
     log(`检测到代理客户端已在运行，代理端口 ${already.port}（来源：${already.via}）`);
@@ -577,16 +818,17 @@ export async function ensureProxyClient({
   }
 
   if (!exe) {
-    log('没找到代理客户端的可执行文件，无法自动启动（可在技能设置里填它的目录或 exe 路径）');
+    log('未找到代理客户端可执行文件，无法自动启动');
     return { port: null, started: false, exe: null, via: 'not-found' };
   }
 
-  log(`代理客户端没在运行，正在启动：${exe}`);
+  log(`代理客户端未运行，正在启动：${exe}`);
   try {
-    const { spawn } = await import('node:child_process');
     const extra = Array.isArray(startArgs) ? startArgs.map(String) : [];
     const child = spawn(exe, extra, {
-      detached: true, stdio: 'ignore', windowsHide: false,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
       cwd: path.dirname(exe)
     });
     child.unref();
@@ -597,8 +839,7 @@ export async function ensureProxyClient({
 
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    await new Promise((r) => { const t = setTimeout(r, pollMs); t.unref?.(); });
-    // Clash for Windows 每次启动都会重写 data/config.yaml（含新的随机控制端口），所以每轮重读
+    await sleep(pollMs, signal);
     const fresh = readClashRuntimeConfig(exe);
     if (fresh.controllerPort) runtime.controllerPort = fresh.controllerPort;
     if (fresh.mixedPort) runtime.mixedPort = fresh.mixedPort;
@@ -608,171 +849,434 @@ export async function ensureProxyClient({
       return { port: got.port, started: true, exe, via: got.via };
     }
   }
-  log(`等了 ${Math.round(waitMs / 1000)} 秒代理客户端还没就绪，放弃自动启动`);
+  log(`等待 ${Math.round(waitMs / 1000)} 秒代理客户端仍未就绪，放弃自动启动`);
   return { port: null, started: false, exe, via: 'timeout' };
 }
 
 /**
- * 解析出这次要用的代理，并**实测选快的那条**。
- *
- * 顺序：
- *   ① useProxy=false → 直连
- *   ② 设置里的端口探活 → 通了就用它测速
- *   ③ 不通 → 读系统代理 / 扫常见端口
- *   ④ 还是没有，且允许自动启动 → 尝试拉起 Clash
- *   ⑤ 用能用的候选做代理/直连测速，选快的
+ * 解析并测速选择最佳路线（修复 M4：用组合 AbortController 真正中止超时探测链）。
  */
-export async function resolveProxy(conf = {}, { log = () => {}, hosts = [] } = {}) {
+export async function resolveProxy(conf = {}, { log = () => {}, hosts = [], signal = null } = {}) {
+  throwIfAborted(signal);
   if (conf.useProxy === false) {
-    log('按设置直连（未启用代理）');
-    return { proxy: null, how: 'direct' };
+    log('按配置强制直连（useProxy=false）');
+    return { proxy: null, how: 'direct', allowAutoProxy: false };
   }
-  // 整条探测链给一个硬上限。上面每个环节都有自己的超时，但"多个环节各自超时"
-  // 累起来依然可能很久；实测还出现过某个环节干脆不 settle 的情况，
-  // 表现是整趟下载毫无反应。探测只是锦上添花，绝不该拖死主流程。
   const budgetMs = Math.max(5000, Number(conf.proxyProbeBudgetMs) || 25000);
-  const result = await withBudget(probeChain(conf, { log, hosts }), budgetMs, null);
-  if (result) return result;
-  log(`代理探测超过 ${Math.round(budgetMs / 1000)} 秒，放弃探测按直连继续`);
-  return { proxy: null, how: 'direct-timeout' };
+  const { ac, cleanup } = linkAbortController(signal, budgetMs, `代理探测超过 ${Math.round(budgetMs / 1000)} 秒`);
+  try {
+    return await probeChain(conf, { log, hosts, signal: ac.signal });
+  } catch (e) {
+    // 若是外部主动取消则向上透传；若是内部预算超时则按直连兜底继续
+    if (signal?.aborted) throwIfAborted(signal);
+    if (e instanceof JmError && e.stage === 'timeout') {
+      log(`代理探测超过 ${Math.round(budgetMs / 1000)} 秒，已中止探测并按直连继续`);
+      return { proxy: null, how: 'direct-timeout', allowAutoProxy: true };
+    }
+    throw e;
+  } finally {
+    cleanup();
+  }
 }
 
-async function probeChain(conf, { log = () => {}, hosts = [] } = {}) {
-  const candidates = [];
+async function probeChain(conf, { log = () => {}, hosts = [], signal = null } = {}) {
+  throwIfAborted(signal);
+  const extra = [];
   const cfgHost = String(conf.proxyHost || '').trim();
   const cfgPort = Number(conf.proxyPort) || 0;
-  if (cfgHost && cfgPort) candidates.push({ host: cfgHost, port: cfgPort, from: 'configured' });
+  if (cfgHost && cfgPort) extra.push({ host: cfgHost, port: cfgPort, from: 'configured' });
 
-  // 系统代理设置 + 常见端口
-  const detected = await detectSystemProxy({ log, extra: candidates });
-  if (detected) candidates.push({ ...detected, from: 'detected' });
+  let live = await detectSystemProxy({ log, extra, signal });
 
-  // 逐个探活（用 JM 的目标域名探，不能用通用站点 —— 见 probeProxy 注释）
-  let live = null;
-  const seen = new Set();
-  for (const c of candidates) {
-    const key = `${c.host}:${c.port}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (await probeProxy(c.host, c.port)) { live = { host: c.host, port: c.port, from: c.from }; break; }
-  }
-
-  // 都不行 → 且用户允许的话，试着把代理客户端拉起来
   if (!live && conf.autoStartVpn === true) {
     const r = await ensureProxyClient({
       exePath: conf.clashPath || '',
       controllerPort: conf.clashControllerPort || 0,
       secret: conf.clashSecret || '',
-      log
+      log,
+      signal
     });
     if (r.port) live = { host: '127.0.0.1', port: r.port, from: r.started ? 'vpn-started' : 'vpn-running' };
   }
-  if (!live && cfgHost && cfgPort) log(`设置里的代理 ${cfgHost}:${cfgPort} 连不上，也没有别的可用代理`);
 
-  // 有代理候选就跟直连实测比一次，选快的
-  if (live && hosts.length) {
-    const { proxy } = live;
-    const raced = await raceRoutes(hosts, { proxy, log });
-    if (raced) return { proxy: raced.proxy, how: raced.proxy ? `${live.from}+faster` : 'direct-faster' };
+  if (!live && cfgHost && cfgPort) {
+    log(`配置的代理 ${cfgHost}:${cfgPort} 不可用，也未探测到其他本地代理`);
   }
-  if (live) return { proxy: { host: live.host, port: live.port }, how: live.from };
 
-  log('没找到可用代理，按直连尝试（部分线路在国内可直连）');
-  return { proxy: null, how: 'direct' };
+  if (live && hosts.length) {
+    const liveProxy = { host: live.host, port: live.port };
+    const raced = await raceRoutes(hosts, { proxy: liveProxy, log, signal });
+    if (raced) {
+      return {
+        proxy: raced.proxy,
+        how: raced.proxy ? `${live.from}+faster` : 'direct-faster',
+        ms: raced.ms,
+        allowAutoProxy: true
+      };
+    }
+  }
+  if (live) return { proxy: { host: live.host, port: live.port }, how: live.from, allowAutoProxy: true };
+
+  log('未发现可用本地代理，尝试直连');
+  return { proxy: null, how: 'direct', allowAutoProxy: true };
 }
 
-/** 拉分流表拿域名列表；全部失败时返回兜底列表并附带 warn 文案。 */
-export async function discoverHosts({ proxy = null, log = () => {} } = {}) {
+export async function discoverHosts({ proxy = null, log = () => {}, signal = null } = {}) {
+  throwIfAborted(signal);
   for (const src of FORK_SOURCES) {
     try {
-      const r = await httpGet(src, { 'user-agent': UA }, { proxy, tries: 1, timeoutMs: 12000 });
+      const r = await httpGet(src, { 'user-agent': UA }, { proxy, tries: 1, timeoutMs: 10000, signal });
       if (r.status !== 200) { log(`分流表 ${src} → HTTP ${r.status}`); continue; }
       const j = decryptForkList(r.body);
       const hosts = [...new Set([...(j.Setting || []), ...(j.Server || [])].filter(Boolean))];
       if (hosts.length) { log(`分流表解出 ${hosts.length} 条线路`); return { hosts, warn: null }; }
     } catch (e) {
+      if (e instanceof JmError && e.stage === 'aborted') throw e;
       log(`分流表 ${src} 失败：${e.message}`);
     }
   }
-  return { hosts: [...FALLBACK_HOSTS], warn: '分流表拉取失败，用的是内置兜底线路' };
+  return { hosts: [...FALLBACK_HOSTS], warn: '分流表拉取失败，已切换至内置兜底线路' };
 }
 
-/** 并发测延迟，挑最快的一条可用线路。 */
-export async function pickHost(hosts, { proxy = null, log = () => {} } = {}) {
+export async function pickHost(hosts, { proxy = null, log = () => {}, signal = null, timeoutMs = 6000 } = {}) {
+  throwIfAborted(signal);
   const list = hosts?.length ? hosts : FALLBACK_HOSTS;
-  const results = await Promise.all(list.map(async (host) => {
-    const t0 = Date.now();
-    try {
-      const { headers } = appHeaders();
-      const r = await httpGet(`https://${host}/promote_list?page=1`, headers, { proxy, tries: 1, timeoutMs: 10000 });
-      const j = JSON.parse(r.body);
-      return j.code === 200 ? { host, ms: Date.now() - t0 } : null;
-    } catch { return null; }
-  }));
-  const live = results.filter(Boolean).sort((a, b) => a.ms - b.ms);
-  if (!live.length) {
-    throw new JmError('所有禁漫线路都不可用。请确认 VPN / 代理已开启。', { stage: 'proxy' });
+  const { ac, cleanup } = linkAbortController(signal);
+
+  try {
+    const live = [];
+    let resolveFirst;
+    const firstReady = new Promise((r) => { resolveFirst = r; });
+
+    const allDone = Promise.all(list.map(async (host) => {
+      if (ac.signal.aborted) return;
+      const t0 = Date.now();
+      try {
+        const { headers } = appHeaders();
+        const r = await httpGet(`https://${host}/promote_list?page=1`, headers, {
+          proxy, tries: 1, timeoutMs, signal: ac.signal
+        });
+        const j = JSON.parse(r.body);
+        if (j.code === 200) {
+          live.push({ host, ms: Date.now() - t0 });
+          resolveFirst();
+        }
+      } catch { /* ignore */ }
+    }));
+
+    await Promise.race([
+      allDone,
+      firstReady.then(() => sleep(300, ac.signal).catch(() => {}))
+    ]);
+    ac.abort();
+    await Promise.allSettled([allDone]);
+    throwIfAborted(signal);
+
+    if (!live.length) {
+      throw new JmError('所有禁漫 API 线路均不可用，请确认网络或代理状态', { stage: 'proxy' });
+    }
+    live.sort((a, b) => a.ms - b.ms);
+    log(`选用 API 线路 ${live[0].host}（${live[0].ms}ms）`);
+    return live[0].host;
+  } finally {
+    cleanup();
   }
-  log(`选用线路 ${live[0].host}（${live[0].ms}ms）`);
-  return live[0].host;
 }
 
-// ── 业务接口 ───────────────────────────────────────────────────────────────
+// ── TTL 路由缓存（引用计数独立取消 + 启动时代际定序防旧结果覆写 + 故障重连，修复 R-M1/R-M3/M3）──
 
-/**
- * 一个带会话状态的客户端。同一批次请求复用线路、版本号与图片域名。
- */
+const routeCache = new Map();
+/** @type {Map<string, { ac: AbortController, refCount: number, settled: boolean, startGen: number, promise: Promise<object> }>} */
+const inflightInit = new Map();
+let cacheGenCounter = 0;
+let globalInvalidationGen = 0;
+const keyInvalidationGen = new Map();
+const DEFAULT_ROUTE_TTL_MS = 5 * 60 * 1000;
+const MAX_ROUTE_CACHE_SIZE = 32;
+
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof JmError
+        ? signal.reason
+        : new JmError(signal.reason instanceof Error ? signal.reason.message : String(signal.reason || '任务已取消'), { stage: 'aborted', code: 'ABORT_ERR' })
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof JmError
+          ? signal.reason
+          : new JmError(signal.reason instanceof Error ? signal.reason.message : String(signal.reason || '任务已取消'), { stage: 'aborted', code: 'ABORT_ERR' })
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); }
+    );
+  });
+}
+
+function routeCacheKey(conf = {}) {
+  return JSON.stringify({
+    useProxy: conf.useProxy !== false,
+    proxyHost: String(conf.proxyHost || ''),
+    proxyPort: Number(conf.proxyPort || 0)
+  });
+}
+
+function sweepRouteCache(ttlMs = DEFAULT_ROUTE_TTL_MS) {
+  const now = Date.now();
+  for (const [k, v] of routeCache.entries()) {
+    if (now - v.ts >= ttlMs) routeCache.delete(k);
+  }
+  while (routeCache.size > MAX_ROUTE_CACHE_SIZE) {
+    const oldest = routeCache.keys().next().value;
+    if (oldest === undefined) break;
+    routeCache.delete(oldest);
+  }
+}
+
+export function clearRouteCache() {
+  globalInvalidationGen = ++cacheGenCounter;
+  routeCache.clear();
+  inflightInit.clear();
+  keyInvalidationGen.clear();
+}
+
+export function invalidateRouteCache(conf = {}, expectedGen = null) {
+  const key = routeCacheKey(conf);
+  if (expectedGen === null) {
+    const inv = ++cacheGenCounter;
+    keyInvalidationGen.set(key, inv);
+    inflightInit.delete(key);
+    return routeCache.delete(key);
+  }
+  const cur = routeCache.get(key);
+  if (!cur || cur.gen !== expectedGen) return false;
+  keyInvalidationGen.set(key, Math.max(keyInvalidationGen.get(key) || 0, expectedGen));
+  routeCache.delete(key);
+  return true;
+}
+
+export function getRouteCacheSnapshot() {
+  sweepRouteCache();
+  const out = {};
+  for (const [k, v] of routeCache.entries()) {
+    out[k] = {
+      gen: v.gen,
+      ageMs: Date.now() - v.ts,
+      host: v.host,
+      proxy: v.proxy,
+      proxyHow: v.proxyHow,
+      version: v.version,
+      imageHosts: v.imageHosts
+    };
+  }
+  return out;
+}
+
+// ── 业务客户端 ─────────────────────────────────────────────────────────────
+
 export class JmClient {
-  constructor({ proxy = null, log = () => {}, timeoutMs = 20000 } = {}) {
-    this.proxy = proxy;
-    this.proxyHow = proxy ? 'configured' : 'direct';
+  constructor({
+    proxy = null,
+    log = () => {},
+    timeoutMs = 20000,
+    signal = null,
+    allowAutoProxy = true,
+    cacheKey = null,
+    cacheGen = 0
+  } = {}) {
+    this.proxy = normalizeProxy(proxy);
+    this.proxyHow = this.proxy ? 'configured' : 'direct';
+    this.allowAutoProxy = allowAutoProxy !== false;
+    this.cacheKey = cacheKey;
+    this.cacheGen = cacheGen;
     this.log = log;
     this.timeoutMs = timeoutMs;
+    this.signal = signal;
     this.host = '';
     this.version = DEFAULT_APP_VERSION;
     this.imageHosts = [...FALLBACK_IMAGE_HOSTS];
+    this.imageHostsProbed = false;
   }
 
   /**
-   * 建连：解析代理 → 拉分流 → 选线路 → 读 setting。
-   * 线路全挂时会自动重新探测代理再试一轮（VPN 中途开关是最常见的场景）。
+   * 工厂方法：TTL 缓存 + 独立控制器的引用计数共享初始化（R-M1）。
+   * 取消任一订阅者仅退出自己，绝不中断其他订阅者；仅当最后一位订阅者离开时才取消底层探测。
    */
-  async init({ autoProxy = null, preDiscoveredHosts = null } = {}) {
+  static async create(conf = {}, {
+    log = () => {},
+    signal = null,
+    forceRefresh = false,
+    ttlMs = DEFAULT_ROUTE_TTL_MS,
+    _discoverFn = discoverHosts
+  } = {}) {
+    throwIfAborted(signal);
+    sweepRouteCache(ttlMs);
+    const key = routeCacheKey(conf);
+    const allowAutoProxy = conf.useProxy !== false;
+
+    const buildFromEntry = (entry, cachedFlag) => {
+      const client = new JmClient({
+        proxy: entry.proxy,
+        log,
+        signal,
+        allowAutoProxy: entry.allowAutoProxy,
+        cacheKey: key,
+        cacheGen: entry.gen
+      });
+      client.proxyHow = cachedFlag ? `${entry.proxyHow}(cached)` : entry.proxyHow;
+      client.host = entry.host;
+      client.version = entry.version;
+      client.imageHosts = [...entry.imageHosts];
+      client.imageHostsProbed = entry.imageHostsProbed;
+      return client;
+    };
+
+    const cached = !forceRefresh ? routeCache.get(key) : null;
+    if (cached && (Date.now() - cached.ts) < ttlMs) {
+      const client = buildFromEntry(cached, true);
+      log(`命中路由缓存：线路 ${client.host}，连接 ${client.proxyHow}`);
+      return client;
+    }
+
+    let slot = !forceRefresh ? inflightInit.get(key) : null;
+    let joinedExisting = Boolean(slot);
+
+    if (!slot) {
+      // M3：在启动时即分配单调代际号，确保先启动的慢初始化绝不能覆盖后启动的强制刷新或 clearRouteCache
+      const startGen = ++cacheGenCounter;
+      const sharedAc = new AbortController();
+      const newSlot = {
+        ac: sharedAc,
+        refCount: 0,
+        settled: false,
+        startGen,
+        promise: null
+      };
+      newSlot.promise = (async () => {
+        const { hosts, warn } = await _discoverFn({ proxy: null, log, signal: sharedAc.signal });
+        if (warn) log(warn);
+        const route = await resolveProxy(conf, { log, hosts, signal: sharedAc.signal });
+        const client = new JmClient({
+          proxy: route.proxy,
+          log,
+          signal: sharedAc.signal,
+          allowAutoProxy
+        });
+        await client.init({ autoProxy: route, preDiscoveredHosts: hosts });
+        const entry = {
+          gen: startGen,
+          ts: Date.now(),
+          proxy: client.proxy,
+          proxyHow: client.proxyHow,
+          allowAutoProxy,
+          host: client.host,
+          version: client.version,
+          imageHosts: [...client.imageHosts],
+          imageHostsProbed: false
+        };
+        const minValid = Math.max(globalInvalidationGen, keyInvalidationGen.get(key) || 0);
+        const existing = routeCache.get(key);
+        if (startGen > minValid && (!existing || startGen > existing.gen)) {
+          routeCache.set(key, entry);
+          sweepRouteCache(ttlMs);
+        }
+        return entry;
+      })();
+      // 链式 .finally().catch()：确保最后一位订阅者取消或初始化失败时派生 Promise 绝不产生 unhandledRejection
+      newSlot.promise.finally(() => {
+        newSlot.settled = true;
+        if (inflightInit.get(key) === newSlot) inflightInit.delete(key);
+      }).catch(() => {});
+      const prevSlot = inflightInit.get(key);
+      if (!prevSlot || startGen > prevSlot.startGen) {
+        inflightInit.set(key, newSlot);
+      }
+      slot = newSlot;
+    }
+
+    slot.refCount++;
+    try {
+      const entry = await awaitWithSignal(slot.promise, signal);
+      return buildFromEntry(entry, joinedExisting);
+    } finally {
+      slot.refCount--;
+      if (slot.refCount <= 0 && !slot.settled) {
+        slot.ac.abort(new JmError('所有等待该路线初始化的任务已取消', { stage: 'aborted', code: 'ABORT_ERR' }));
+        if (inflightInit.get(key) === slot) inflightInit.delete(key);
+      }
+    }
+  }
+
+  /**
+   * 带单次条件失效重连的调用包装器（R-M3 / M4）：
+   * - 仅对明确可重试网络/代理/上游 5xx 故障失效当前代际并重选一次（不依赖错误文本正则）
+   * - 业务 404/无权限/真实空内容不触发盲目重连
+   * - 同代际并发失败者共享同一轮在途刷新（不传 forceRefresh 绕过 inflightInit）
+   */
+  static async withAutoReconnect(conf, { log = () => {}, signal = null } = {}, fn) {
+    let client = await JmClient.create(conf, { log, signal });
+    try {
+      return await fn(client);
+    } catch (e) {
+      if (e instanceof JmError && (e.stage === 'aborted' || e.stage === 'input' || e.stage === 'timeout' || e.stage === 'auth' || e.stage === 'album' || e.stage === 'api')) {
+        throw e;
+      }
+      const errCode = String(e?.code || e?.cause?.code || '');
+      const isRetryableTransport = (e instanceof JmError && (e.retryable === true || e.stage === 'net' || e.stage === 'proxy'))
+        || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH)$/.test(errCode);
+      if (!isRetryableTransport || !client.cacheGen) throw e;
+      const invalidated = invalidateRouteCache(conf, client.cacheGen);
+      if (invalidated) {
+        log(`缓存路由 ${client.host}（gen=${client.cacheGen}）传输或上游异常，已失效并重新选线重试一次…`);
+      } else {
+        log(`缓存路由 ${client.host}（gen=${client.cacheGen}）已由其他并发任务失效，复用最新路线重试一次…`);
+      }
+      client = await JmClient.create(conf, { log, signal, forceRefresh: false });
+      return await fn(client);
+    }
+  }
+
+  async init({ autoProxy = null, preDiscoveredHosts = null, includeFallbackHosts = true } = {}) {
+    throwIfAborted(this.signal);
     if (autoProxy) {
-      this.proxy = autoProxy.proxy;
-      this.proxyHow = autoProxy.how;
+      this.proxy = normalizeProxy(autoProxy.proxy);
+      this.proxyHow = autoProxy.how || (this.proxy ? 'proxied' : 'direct');
+      if (autoProxy.allowAutoProxy === false) this.allowAutoProxy = false;
     }
     let hosts = preDiscoveredHosts;
     if (!hosts) {
-      const d = await discoverHosts({ proxy: this.proxy, log: this.log });
+      const d = await discoverHosts({ proxy: this.proxy, log: this.log, signal: this.signal });
       if (d.warn) this.log(d.warn);
       hosts = d.hosts;
     }
-    // 分流表给的线路优先，但把兜底线路也一起参与测速 ——
-    // 分流表里的域名在国内直连经常被 TLS 阻断，而兜底里有意料之外能通的
-    const merged = [...new Set([...hosts, ...FALLBACK_HOSTS])];
+    const merged = includeFallbackHosts ? [...new Set([...hosts, ...FALLBACK_HOSTS])] : [...new Set(hosts)];
     try {
-      this.host = await pickHost(merged, { proxy: this.proxy, log: this.log });
+      this.host = await pickHost(merged, { proxy: this.proxy, log: this.log, signal: this.signal });
     } catch (e) {
-      // 一轮全挂：如果当前是直连，试着自动找代理再来一次
+      if (e instanceof JmError && e.stage === 'aborted') throw e;
       if (!this.proxy) {
-        this.log('所有线路直连都不通，尝试自动探测本地代理…');
-        const found = await detectSystemProxy({ log: this.log });
+        // M5：强制直连（allowAutoProxy === false）绝不偷偷探测本地代理
+        if (!this.allowAutoProxy) {
+          throw new JmError('强制直连模式下所有禁漫线路均不可达（已按设置禁止自动探测代理）', { stage: 'net', cause: e });
+        }
+        this.log('所有线路直连不通，尝试自动探测本地代理…');
+        const found = await detectSystemProxy({ log: this.log, signal: this.signal });
         if (found) {
-          this.proxy = found;
+          this.proxy = { host: found.host, port: found.port };
           this.proxyHow = 'detected-retry';
-          this.host = await pickHost(merged, { proxy: this.proxy, log: this.log });
+          this.host = await pickHost(merged, { proxy: this.proxy, log: this.log, signal: this.signal });
         } else {
-          throw new JmError(
-            '所有禁漫线路都连不上，也没探测到可用的本地代理。'
-            + '这批域名需要代理才能访问（或换个时间/线路再试）。',
-            { stage: 'proxy', cause: e }
-          );
+          throw new JmError('所有禁漫线路均不可达，且未探测到可用本地代理', { stage: 'proxy', cause: e });
         }
       } else {
-        // 有代理还全挂 → 换成直连再试一次（VPN 关了但代理设置还留着的情况）
-        this.log('带着代理连不上，改为直连重试…');
-        const directHost = await pickHost(merged, { proxy: null, log: this.log }).catch(() => null);
+        this.log('走代理线路全挂，改用直连重试…');
+        const directHost = await pickHost(merged, { proxy: null, log: this.log, signal: this.signal }).catch(() => null);
         if (!directHost) throw e;
         this.proxy = null;
         this.proxyHow = 'direct-retry';
@@ -787,73 +1291,240 @@ export class JmClient {
     try {
       const { ts, headers } = appHeaders();
       const r = await httpGet(`https://${this.host}/setting?app_img_shunt=1`, headers, {
-        proxy: this.proxy, timeoutMs: this.timeoutMs
+        proxy: this.proxy, timeoutMs: this.timeoutMs, signal: this.signal
       });
       const j = JSON.parse(r.body);
       const data = JSON.parse(decodeRespData(j.data, ts));
       if (data.jm3_version) this.version = String(data.jm3_version);
       const host = String(data.img_host || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
       if (host) this.imageHosts = [host, ...FALLBACK_IMAGE_HOSTS.filter((h) => h !== host)];
-      this.log(`协议版本 ${this.version}，图片域名 ${this.imageHosts[0]}`);
+      this.log(`协议版本 ${this.version}，首选图片域名 ${this.imageHosts[0]}`);
       return data;
     } catch (e) {
-      // setting 失败不该拦死主流程：用默认版本 + 兜底图片域名继续
-      this.log(`setting 读取失败（用默认值继续）：${e.message}`);
+      if (e instanceof JmError && e.stage === 'aborted') throw e;
+      this.log(`setting 读取失败（沿用默认值）：${e.message}`);
       return null;
     }
   }
 
   /**
-   * 调一个 JSON 接口。data 是密文时自动解密（密钥用本次请求的 ts）。
-   * 返回 { code, data, raw }；data 解不开时为 null。
+   * 分别校验传输层 HTTP 状态与业务层 JSON envelope.code（L-01）：
+   * 避免 HTTP 200 掩盖响应体中的 401/403/429/503 或其他业务错误码。
    */
-  async api(path, { secret = APP_TOKEN_SECRET_2 } = {}) {
+  _assertApiResponseOk(r, { allowHtml = false } = {}) {
+    if (!r || typeof r !== 'object') return;
+    const httpStatus = Number(r.httpStatus || 0);
+    const bizCode = Number(r.code ?? 0);
+
+    // 1) 传输层状态
+    if (httpStatus >= 500) {
+      throw new JmError(`上游线路返回 HTTP ${httpStatus}`, {
+        stage: 'net',
+        code: `HTTP_${httpStatus}`,
+        status: httpStatus,
+        retryable: true
+      });
+    }
+    if (httpStatus === 429) {
+      throw new JmError('上游线路限流（HTTP 429）', {
+        stage: 'net',
+        code: 'HTTP_429',
+        status: 429,
+        retryable: true
+      });
+    }
+    if (httpStatus === 401 || httpStatus === 403) {
+      throw new JmError(`无权限访问或为私有内容（HTTP ${httpStatus}）`, {
+        stage: 'auth',
+        code: `HTTP_${httpStatus}`,
+        status: httpStatus,
+        retryable: false
+      });
+    }
+    if (!allowHtml && r.html && !r.data) {
+      const st = httpStatus || bizCode || 502;
+      throw new JmError(`上游线路返回非预期 HTML 响应（HTTP ${st}）`, {
+        stage: 'net',
+        code: 'UPSTREAM_HTML',
+        status: st,
+        retryable: true
+      });
+    }
+
+    // 2) 业务层响应码（仅在明确非 0 / 非 200 时分类判定；5xx 严格限定 500..599，避免 10099 等业务码被误判）
+    if (Number.isFinite(bizCode) && bizCode !== 0 && bizCode !== 200) {
+      if (bizCode >= 500 && bizCode <= 599) {
+        throw new JmError(`上游业务接口异常（code=${bizCode}）`, {
+          stage: 'net',
+          code: `API_${bizCode}`,
+          status: bizCode,
+          retryable: true
+        });
+      }
+      if (bizCode === 429) {
+        throw new JmError('上游业务接口限流（code=429）', {
+          stage: 'net',
+          code: 'API_429',
+          status: 429,
+          retryable: true
+        });
+      }
+      if (bizCode === 401 || bizCode === 403) {
+        throw new JmError(`无权限访问或为私有内容（code=${bizCode}）`, {
+          stage: 'auth',
+          code: `API_${bizCode}`,
+          status: bizCode,
+          retryable: false
+        });
+      }
+      if (bizCode === 404) return;
+      if (!r.data) {
+        const msg = String(r.envelope?.errorMsg || r.envelope?.msg || r.message || '').trim();
+        throw new JmError(
+          `上游返回业务错误（code=${bizCode}${msg ? `：${msg}` : ''}）`,
+          { stage: 'api', code: `API_${bizCode}`, status: bizCode, retryable: false }
+        );
+      }
+    }
+  }
+
+  async api(apiPath, { secret = APP_TOKEN_SECRET_2, signal = null, expectJson = true } = {}) {
+    const effSignal = combineSignals(this.signal, signal);
+    throwIfAborted(effSignal);
     const { ts, headers } = appHeaders({ secret, version: this.version });
-    const r = await httpGet(`https://${this.host}${path}`, headers, {
-      proxy: this.proxy, timeoutMs: this.timeoutMs
+    const r = await httpGet(`https://${this.host}${apiPath}`, headers, {
+      proxy: this.proxy, timeoutMs: this.timeoutMs, signal: effSignal
     });
+    if (r.status >= 500) {
+      throw new JmError(`上游线路返回 HTTP ${r.status}`, {
+        stage: 'net',
+        code: `HTTP_${r.status}`,
+        status: r.status,
+        retryable: true
+      });
+    }
+    if (r.status === 429) {
+      throw new JmError('上游线路限流（HTTP 429）', {
+        stage: 'net',
+        code: 'HTTP_429',
+        status: 429,
+        retryable: true
+      });
+    }
+    if (r.status === 401 || r.status === 403) {
+      throw new JmError(`无权限访问或为私有内容（HTTP ${r.status}）`, {
+        stage: 'auth',
+        code: `HTTP_${r.status}`,
+        status: r.status,
+        retryable: false
+      });
+    }
+    if (r.status === 404) {
+      return { code: 404, httpStatus: 404, data: null, raw: r.body, notFound: true };
+    }
     let envelope;
-    try { envelope = JSON.parse(r.body); } catch {
-      // 非 JSON（例如 /chapter_view_template 返回 HTML）→ 原样交回
-      return { code: r.status, data: null, raw: r.body, html: true };
+    try {
+      envelope = JSON.parse(r.body);
+    } catch {
+      const out = { code: r.status, httpStatus: r.status, data: null, raw: r.body, html: true };
+      if (expectJson) this._assertApiResponseOk(out, { allowHtml: false });
+      return out;
     }
     let data = envelope.data;
     if (typeof data === 'string') {
-      try { data = JSON.parse(decodeRespData(data, ts)); } catch { data = null; }
+      try {
+        data = JSON.parse(decodeRespData(data, ts, APP_TOKEN_SECRET));
+      } catch {
+        try {
+          data = JSON.parse(decodeRespData(data, ts, APP_TOKEN_SECRET_2));
+        } catch {
+          data = null;
+        }
+      }
     }
-    return { code: envelope.code, data, raw: r.body, envelope };
+    return { code: envelope.code, httpStatus: r.status, data, raw: r.body, envelope };
   }
 
-  /** 搜索本子；返回 { total, list }。 */
-  async search(keyword, page = 1) {
+  async search(keyword, pageOrOpts = 1) {
+    const opts = typeof pageOrOpts === 'number' ? { page: pageOrOpts } : (pageOrOpts || {});
+    const page = Math.max(1, Number(opts.page) || 1);
+    const sort = Object.hasOwn(SEARCH_SORTS, opts.sort) ? opts.sort : 'mr';
     const q = encodeURIComponent(String(keyword || '').trim());
-    const r = await this.api(`/search?search_query=${q}&page=${page}`);
+    const r = await this.api(`/search?search_query=${q}&page=${page}&o=${sort}`, { signal: opts.signal || null });
+    this._assertApiResponseOk(r);
     const d = r.data || {};
-    return { total: Number(d.total) || 0, list: Array.isArray(d.content) ? d.content : [] };
+    const content = Array.isArray(d.content) ? d.content : [];
+    const list = content.map((item) => ({
+      id: String(item.id || ''),
+      name: String(item.name || '').trim(),
+      author: String(item.author || '').trim(),
+      category: item.category?.title || item.category_sub?.title || '',
+      description: String(item.description || '').trim(),
+      updateAt: item.update_at || null
+    })).filter((x) => x.id);
+    return {
+      keyword: String(keyword || '').trim(),
+      page,
+      sort,
+      total: Number(d.total) || list.length,
+      list
+    };
   }
 
-  /** 最新上架（用来做连通性验证 / 随机推荐）。 */
-  async latest(page = 1) {
-    const r = await this.api(`/latest?page=${page}`);
+  async latest(page = 1, { signal = null } = {}) {
+    const r = await this.api(`/latest?page=${Math.max(1, Number(page) || 1)}`, { signal });
+    this._assertApiResponseOk(r);
     return Array.isArray(r.data) ? r.data : [];
   }
 
-  /** 本子详情：名称、作者、标签、章节列表。 */
-  async album(id) {
-    const r = await this.api(`/album?id=${encodeURIComponent(id)}`);
-    return r.data || null;
+  async album(id, { signal = null } = {}) {
+    const r = await this.api(`/album?id=${encodeURIComponent(id)}`, { signal });
+    this._assertApiResponseOk(r);
+    if (r?.notFound || Number(r?.code) === 404) return null;
+    const d = r?.data;
+    if (!d || !d.name) return null;
+    const rawSeries = Array.isArray(d.series) ? d.series : [];
+    let series;
+    if (rawSeries.length) {
+      series = rawSeries.map((s, idx) => {
+        const cid = String(s?.id ?? '').replace(/[^\d]/g, '');
+        if (!cid) {
+          throw new JmError(`本子 JM${id} 第 ${idx + 1} 话缺少有效的章节 ID`, { stage: 'album' });
+        }
+        return {
+          index: idx + 1,
+          id: cid,
+          sort: String(s.sort || idx + 1),
+          name: String(s.name || `第${idx + 1}话`).trim()
+        };
+      });
+    } else {
+      series = [{ index: 1, id: String(d.id || id), sort: '1', name: '' }];
+    }
+    const authors = Array.isArray(d.author) ? d.author : (d.author ? [String(d.author)] : []);
+    const tags = Array.isArray(d.tags) ? d.tags.map(String) : [];
+    return {
+      ...d,
+      id: String(d.id || id),
+      name: String(d.name || '').trim(),
+      authors,
+      authorText: authors.join(' / '),
+      tags,
+      series,
+      totalChapters: series.length,
+      totalViews: Number(d.total_views) || 0,
+      likes: Number(d.likes) || 0,
+      description: String(d.description || '').trim()
+    };
   }
 
-  /**
-   * 章节图片文件名列表。
-   * 注意 album 与 chapter 的 id 常常相同（单章本子），所以两者都接受同一个 id。
-   */
-  async chapter(id) {
-    const r = await this.api(`/chapter?id=${encodeURIComponent(id)}`);
-    const d = r.data || {};
+  async chapter(chapterId, { signal = null } = {}) {
+    const r = await this.api(`/chapter?id=${encodeURIComponent(chapterId)}`, { signal });
+    this._assertApiResponseOk(r);
+    const d = r?.data || {};
     const images = Array.isArray(d.images) ? d.images : [];
     return {
-      id: d.id ?? id,
+      id: String(d.id ?? chapterId),
       name: String(d.name || ''),
       series: Array.isArray(d.series) ? d.series : [],
       images: images.map((x) => (typeof x === 'string' ? x : String(x?.path || x?.url || ''))).filter(Boolean),
@@ -861,32 +1532,30 @@ export class JmClient {
     };
   }
 
-  /**
-   * 取 scramble_id —— 决定图片要不要还原、按几段切。
-   * 这个接口返回的是 HTML（不是 JSON），要正则抠。
-   * 抠不到时返回 null，上层按「不还原」处理最安全（宁可原图也不要把好图切坏）。
-   */
-  async scrambleId(id) {
-    const r = await this.api(
-      `/chapter_view_template?id=${encodeURIComponent(id)}&mode=vertical&page=0&app_img_shunt=1&express=off&v=${Date.now()}`
-    );
-    const text = String(r.raw ?? '');
-    const m = /var\s+scramble_id\s*=\s*(\d+)\s*;/.exec(text);
-    return m ? m[1] : null;
+  async scrambleId(chapterId, { signal = null } = {}) {
+    const effSignal = combineSignals(this.signal, signal);
+    const ts = Math.floor(Date.now() / 1000);
+    const query = `/chapter_view_template?id=${encodeURIComponent(chapterId)}&mode=vertical&page=0&app_img_shunt=1&express=off&v=${ts}`;
+    for (const secret of [APP_TOKEN_SECRET_2, APP_TOKEN_SECRET]) {
+      throwIfAborted(effSignal);
+      try {
+        const r = await this.api(query, { secret, signal: effSignal, expectJson: false });
+        throwIfAborted(effSignal);
+        const text = String(r?.raw ?? '');
+        const m = /var\s+scramble_id\s*=\s*(\d+)\s*;/.exec(text);
+        if (m) return Number(m[1]);
+      } catch (e) {
+        if (e instanceof JmError && e.stage === 'aborted') throw e;
+        throwIfAborted(effSignal);
+      }
+    }
+    return null;
   }
 
-  /**
-   * 探活图片域名，把不可用的排到后面。
-   *
-   * 为什么需要：`/setting` 返回的 `img_host` 是动态的（见过 jmapiproxy3.cc、
-   * jmdanjonproxy.xyz、jmdanjonproxy.vip、tencent.jmdanjonproxy.xyz 等好几个）。
-   * 其中一部分在国内直连时会一直挂到超时 —— 每张图都要在它身上白等一轮，
-   * 一本几十页就能把工具拖到超时。所以下载前先花一次请求把顺序探好。
-   *
-   * 以「拿到 HTTP 响应」为准而不是「200」：域名能回 404/403 也说明它通，
-   * 用不存在的路径探活不会真的下载到内容。
-   */
-  async probeImageHosts({ timeoutMs = 6000 } = {}) {
+  async probeImageHosts({ timeoutMs = 4500, signal = null } = {}) {
+    const effSignal = combineSignals(this.signal, signal);
+    throwIfAborted(effSignal);
+    if (this.imageHostsProbed && this.imageHosts.length) return this.imageHosts;
     const heads = {
       'user-agent': UA,
       accept: 'image/*,*/*;q=0.8',
@@ -894,33 +1563,62 @@ export class JmClient {
       referer: `https://${this.host}`
     };
     const list = [...this.imageHosts];
-    const results = await Promise.all(list.map(async (host) => {
-      const t0 = Date.now();
-      try {
-        const r = await httpGet(`https://${host}/media/photos/0/0.webp`, heads, {
-          proxy: this.proxy, tries: 1, timeoutMs
-        });
-        return { host, ms: Date.now() - t0, ok: r.status > 0 };
-      } catch { return { host, ms: Infinity, ok: false }; }
-    }));
-    const live = results.filter((x) => x.ok).sort((a, b) => a.ms - b.ms);
-    if (live.length) {
-      const dead = results.filter((x) => !x.ok).map((x) => x.host);
-      this.imageHosts = [...live.map((x) => x.host), ...dead];
-      this.log(`图片域名探活：可用 ${live.map((x) => `${x.host}(${x.ms}ms)`).join('、')}`
-        + (dead.length ? `；不通 ${dead.join('、')}` : ''));
-    } else {
-      this.log('所有图片域名探活都没回响应，仍按原顺序尝试');
+    const { ac, cleanup } = linkAbortController(effSignal);
+
+    try {
+      const live = [];
+      let resolveFirst;
+      const firstReady = new Promise((r) => { resolveFirst = r; });
+
+      const allDone = Promise.all(list.map(async (host) => {
+        if (ac.signal.aborted) return;
+        const t0 = Date.now();
+        try {
+          const r = await httpGet(`https://${host}/media/photos/0/0.webp`, heads, {
+            proxy: this.proxy, tries: 1, timeoutMs, signal: ac.signal
+          });
+          if (r.status > 0) {
+            live.push({ host, ms: Date.now() - t0 });
+            resolveFirst();
+          }
+        } catch { /* ignore */ }
+      }));
+
+      await Promise.race([
+        allDone,
+        firstReady.then(() => sleep(400, ac.signal).catch(() => {}))
+      ]);
+      ac.abort();
+      await Promise.allSettled([allDone]);
+      throwIfAborted(effSignal);
+
+      if (live.length) {
+        live.sort((a, b) => a.ms - b.ms);
+        const liveSet = new Set(live.map((x) => x.host));
+        const rest = list.filter((h) => !liveSet.has(h));
+        this.imageHosts = [...live.map((x) => x.host), ...rest];
+        this.imageHostsProbed = true;
+        this.log(`图片 CDN 探活：可用 ${live.slice(0, 3).map((x) => `${x.host}(${x.ms}ms)`).join('、')}`);
+        // M5：严格按代际更新，防止过期旧客户端覆盖新缓存
+        if (this.cacheKey && this.cacheGen) {
+          const cached = routeCache.get(this.cacheKey);
+          if (cached && cached.gen === this.cacheGen) {
+            cached.imageHosts = [...this.imageHosts];
+            cached.imageHostsProbed = true;
+          }
+        }
+      } else {
+        this.log('所有图片 CDN 探活无响应，按原顺序尝试');
+      }
+      return this.imageHosts;
+    } finally {
+      cleanup();
     }
-    return this.imageHosts;
   }
 
-  /**
-   * 下载一张图。逐个图片域名重试，全失败才抛。
-   * @param {string} file 形如 00001.webp（来自 chapter.images）
-   */
-  async image(albumId, file) {
-    const path = `/media/photos/${albumId}/${file}`;
+  async image(chapterId, file, { signal = null } = {}) {
+    const effSignal = combineSignals(this.signal, signal);
+    const imgPath = `/media/photos/${chapterId}/${file}`;
     const headers = {
       'user-agent': UA,
       accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
@@ -929,49 +1627,56 @@ export class JmClient {
       'accept-language': 'zh-CN,zh;q=0.9'
     };
     let lastErr;
-    // 每个域名只给它一次机会、且超时压短：不通的域名要快速跳过，
-    // 不能在它身上把整本的预算耗光（有序列表已由 probeImageHosts 排过）
     for (const host of this.imageHosts) {
+      throwIfAborted(effSignal);
       try {
-        const r = await httpGet(`https://${host}${path}`, headers, {
-          proxy: this.proxy, binary: true, tries: 1, timeoutMs: 15000
+        const r = await httpGet(`https://${host}${imgPath}`, headers, {
+          proxy: this.proxy, binary: true, tries: 1, timeoutMs: 15000, signal: effSignal
         });
-        if (r.status === 200 && r.body.length > 200) {
-          // 命中的域名提到最前，后续几十张就不用再逐个试
+        if (r.status === 200 && Buffer.isBuffer(r.body) && r.body.length > 200) {
           if (this.imageHosts[0] !== host) {
             this.imageHosts = [host, ...this.imageHosts.filter((h) => h !== host)];
           }
           return r.body;
         }
-        lastErr = new JmError(`图片域名 ${host} 返回 HTTP ${r.status}`, { stage: 'image' });
-      } catch (e) { lastErr = e; }
+        lastErr = new JmError(`图片域名 ${host} 返回 HTTP ${r.status}`, { stage: 'image', status: r.status });
+      } catch (e) {
+        if (e instanceof JmError && e.stage === 'aborted') throw e;
+        lastErr = e;
+      }
     }
     throw lastErr || new JmError(`图片下载失败：${file}`, { stage: 'image' });
   }
 }
 
-// ── 分段还原 ───────────────────────────────────────────────────────────────
+/** 剥离查询串和哈希后判断是否为 GIF，并计算精确段数（验收项 #3）。 */
+export function isGifFilename(filename) {
+  const clean = String(filename ?? '').split(/[?#]/)[0].trim();
+  return /\.gif$/i.test(clean);
+}
 
-/**
- * 计算一张图被切成几段。
- * 与 JMComic-Crawler-Python 的 JmImageTool.get_num 逐行等价：
- *   aid < scramble_id            → 0（原图，不切）
- *   aid < 268850                 → 10
- *   否则 x = 10（aid < 421926）或 8，取 md5(`${aid}${filename}`) 最后一个
- *   十六进制字符的值 % x * 2 + 2
- *
- * ⚠️ 最后一位取的是**字符**的 charCode，不是把它当十六进制数解析 ——
- * 这一条写错的话段数会偏，表现为图片被切成错位的条纹。
- */
-export function segmentsCount(aid, scrambleId, filename) {
+export function segmentsCount(chapterId, scrambleId, filename) {
+  const clean = String(filename ?? '').split(/[?#]/)[0].trim();
+  if (/\.gif$/i.test(clean)) return 0;
+
   const sId = Number(scrambleId);
-  const aId = Number(aid);
-  if (!Number.isFinite(sId) || !Number.isFinite(aId)) return 0;
-  if (aId < sId) return 0;
-  if (aId < 268850) return 10;
-  const x = aId >= 421926 ? 8 : 10;
-  const hash = md5hex(`${aId}${filename}`);
+  const cId = Number(chapterId);
+  if (!Number.isFinite(sId) || !Number.isFinite(cId)) return 0;
+  if (cId < sId) return 0;
+  if (cId < 268850) return 10;
+
+  const baseName = clean.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
+  const x = cId >= 421926 ? 8 : 10;
+  const hash = md5hex(`${cId}${baseName}`);
   return (hash.charCodeAt(hash.length - 1) % x) * 2 + 2;
 }
 
-export const internals = { md5hex, FORK_SECRET, APP_TOKEN_SECRET, APP_TOKEN_SECRET_2, DEFAULT_APP_VERSION };
+export const internals = {
+  md5hex,
+  FORK_SECRET,
+  APP_TOKEN_SECRET,
+  APP_TOKEN_SECRET_2,
+  DEFAULT_APP_VERSION,
+  DEFAULT_SCRAMBLE_ID,
+  normalizeProxy
+};

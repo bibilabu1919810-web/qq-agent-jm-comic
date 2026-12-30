@@ -1,29 +1,40 @@
 {
   "id": "jm-comic",
-  "name": "JM 本子",
-  "version": "1.1.0",
+  "name": "JM 本子（加密中转强化版）",
+  "version": "1.2.0",
   "apiVersion": 1,
   "category": "media",
-  "description": "按 JM 车牌号下载禁漫本子，还原分段打乱的图片，打包成 PDF 发到当前聊天。",
-  "author": "一个懂你的知心大姐姐（才不是傲娇雌小鬼！），曼波~",
+  "description": "按 JM 车牌号搜索、查详情与下载本子：AES-256-GCM 加密中转拉图 → 验签解密精确还原 → 自动降质分卷输出完整 PDF/CBZ/ZIP（支持可选防风控包装与会话隔离一键解密）。",
+  "author": "jm-comic-studio",
   "enabledByDefault": false,
   "settings": {
     "allowedGroups": "",
+    "outputFormat": "pdf",
     "maxPages": 80,
     "maxSizeMB": 80,
+    "autoSplit": true,
+    "autoCompress": true,
+    "jpegQuality": 82,
+    "maxWidth": 1400,
+    "encryptTransit": true,
+    "protection": "none",
+    "protectionPassword": "",
+    "obfuscateName": false,
+    "disguiseExt": "",
+    "verifyWithSeam": false,
+    "allowDecryptSend": false,
     "proxyHost": "127.0.0.1",
-    "proxyPort": 7890,
+    "proxyPort": 7877,
     "useProxy": true,
     "autoStartVpn": false,
     "clashPath": "",
     "clashControllerPort": 0,
     "cooldownSec": 60,
-    "maxPerHour": 3,
+    "maxPerHour": 5,
     "notifyStart": true,
-    "totalBudgetSec": 240,
+    "totalBudgetSec": 300,
     "searchLimit": 8,
-    "searchCooldownSec": 5,
-    "imageMode": "restore"
+    "searchCooldownSec": 5
   },
   "configSchema": {
     "allowedGroups": {
@@ -31,102 +42,158 @@
       "label": "允许的群号",
       "description": "只有这些群里 @ 机器人才会响应，多个群号用逗号或换行分隔。留空 = 群里完全不响应，只在私聊生效。"
     },
+    "outputFormat": {
+      "type": "enum",
+      "values": ["pdf", "cbz", "zip", "raw"],
+      "label": "默认输出形态",
+      "description": "pdf=还原拼图打成明文 PDF（推荐）；cbz=还原拼图漫画包；zip=还原拼图常规压缩包；raw=不还原直接打包原图 zip。"
+    },
     "maxPages": {
       "type": "number",
-      "label": "单本页数上限",
-      "description": "超过就只取前 N 页，避免一次拖几百张图。默认 80。"
+      "label": "单卷页数上限",
+      "description": "开启自动分卷时为每卷页数上限；关闭自动分卷时为单次截断页数上限。默认 80。"
     },
     "maxSizeMB": {
       "type": "number",
-      "label": "PDF 体积上限（MB）",
-      "description": "生成的 PDF 超过这个大小就拒绝上传。默认 80。"
+      "label": "单卷体积上限（MB）",
+      "description": "超过上限时会先二次解密本地加密缓存做自适应降质，仍超出则按最终包装体积严格分卷。默认 80。"
+    },
+    "autoSplit": {
+      "type": "boolean",
+      "label": "超页数/超体积自动分卷",
+      "description": "开启后长本子会自动拆分为 Part1/Part2 多卷逐个发送。"
+    },
+    "autoCompress": {
+      "type": "boolean",
+      "label": "超体积自适应降质",
+      "description": "开启后超体积时会从阶段一加密缓存二次解密降质重编，无需重新下载图片。"
+    },
+    "jpegQuality": {
+      "type": "number",
+      "label": "图片编码质量（30-95）",
+      "description": "默认 82；想减小文件体积可调到 68~75。"
+    },
+    "maxWidth": {
+      "type": "number",
+      "label": "图片最大宽度（像素）",
+      "description": "默认 1400（填 0 表示不缩放）。"
+    },
+    "encryptTransit": {
+      "type": "boolean",
+      "label": "阶段一：AES-256-GCM 加密中转",
+      "description": "开启后拉取的每张图落盘立即 AES-256-GCM 加密，打包前实时验签解密还原，本地磁盘零明文残留（推荐常开）。"
+    },
+    "protection": {
+      "type": "enum",
+      "values": ["none", "zip-pass", "jmpack"],
+      "label": "阶段二：防风控输出包装",
+      "description": "none=直接发出解密后的正常完整文件（默认）；zip-pass=标准口令加密 ZIP；jmpack=AES-256-GCM 容器。"
+    },
+    "protectionPassword": {
+      "type": "string",
+      "label": "阶段二固定口令（可选）",
+      "description": "仅 zip-pass / jmpack 模式生效；留空时每次随机生成纯 ASCII 强口令并在发送回执中告知。"
+    },
+    "obfuscateName": {
+      "type": "boolean",
+      "label": "文件名脱敏",
+      "description": "开启后隐藏敏感中文标题，改为 doc_xxxxxxxx 格式以降低群文件风控风险。"
+    },
+    "disguiseExt": {
+      "type": "string",
+      "label": "阶段二伪装后缀（可选）",
+      "description": "仅允许 1-8 位字母数字扩展名（如 .dat）；留空使用默认后缀。"
+    },
+    "verifyWithSeam": {
+      "type": "boolean",
+      "label": "启用缝隙得分交叉复核",
+      "description": "默认已修复精确段数公式；开启此项会在公式还原后额外用缝隙得分复核异常。"
+    },
+    "allowDecryptSend": {
+      "type": "boolean",
+      "label": "允许解密后外发文件到聊天",
+      "description": "默认关闭。开启后 jm_decrypt 才可将本会话解密还原出的文件重新上传到当前聊天。"
     },
     "proxyHost": {
       "type": "string",
       "label": "代理地址",
-      "description": "本地代理主机，Clash / v2ray 一般是 127.0.0.1。填错也没关系：技能会先探活，不通就自动读系统代理设置、再扫常见端口。"
+      "description": "本地代理主机，默认 127.0.0.1。"
     },
     "proxyPort": {
       "type": "number",
       "label": "代理端口",
-      "description": "本地代理端口，Clash 默认 7890、v2ray 常见 10809。探不通会自动换，不需要手动改。"
+      "description": "默认 7877（兼容 Clash Plus / Clash 7890 / v2rayN 10809 等自动并发探活）。"
     },
     "useProxy": {
       "type": "boolean",
-      "label": "自动使用代理",
-      "description": "开启时会把「走代理」和「直连」各测一遍，选快的（实测走 Clash 比直连快 3 倍）。不勾=强制直连。"
+      "label": "自动代理测速择优",
+      "description": "开启后会并发实测「走代理」和「直连」择优；关闭则严格强制直连，绝不自动探测代理。"
     },
     "autoStartVpn": {
       "type": "boolean",
-      "label": "需要时自动启动 Clash",
-      "description": "默认关。打开后，代理连不上时会尝试自动启动你的代理客户端（Clash / Clash Verge / v2rayN / sing-box 等，按可执行文件名自动查找）。只把本技能的请求交给它，不改系统代理开关，所以其他模块不受影响。"
+      "label": "需要时自动启动代理客户端",
+      "description": "默认关。开启后若未检测到本地代理，会尝试自动拉起代理客户端。"
     },
     "clashPath": {
       "type": "string",
-      "label": "代理客户端所在目录",
-      "description": "留空会自动在常见安装位置按可执行文件名查找。填目录或 exe 完整路径都行。"
+      "label": "代理客户端目录或 exe 路径",
+      "description": "留空自动在常见安装目录查找。"
     },
     "clashControllerPort": {
       "type": "number",
       "label": "代理客户端控制端口",
-      "description": "留空自动探测 9090 / 54328，也会去读 Clash for Windows 写在 data/config.yaml 里的随机端口。一般不用填。"
+      "description": "留空自动探测。"
     },
     "cooldownSec": {
       "type": "number",
-      "label": "同一会话冷却（秒）",
-      "description": "同一个群/私聊两次下载之间的最小间隔，防止连点刷屏。默认 60。"
+      "label": "同一会话下载冷却（秒）",
+      "description": "同一群/私聊两次下载最小间隔，默认 60 秒。"
     },
     "maxPerHour": {
       "type": "number",
-      "label": "每小时上限",
-      "description": "每个会话每小时最多下载几本（核心发送队列也会限频，这里是更早的一道闸）。默认 3。"
+      "label": "每小时下载上限",
+      "description": "每个会话每小时最多下载本数，默认 5。"
     },
     "notifyStart": {
       "type": "boolean",
       "label": "开工前先回一句",
-      "description": "下载前先说一句「收到，正在下载」，避免长时间没反应让人以为机器人死了。"
+      "description": "开始下载前先发进度提示。"
     },
     "totalBudgetSec": {
       "type": "number",
-      "label": "整趟超时（秒）",
-      "description": "一次下载从开始到发完的总时长上限，超了就中止并报错。默认 240 秒。太大时（几百页）可以调高。"
+      "label": "整趟任务超时（秒）",
+      "description": "触发 AbortController 真正中止底层下载与处理，默认 300 秒。"
     },
     "searchLimit": {
       "type": "number",
-      "label": "搜索返回条数",
-      "description": "「找本子」时列给用户看的候选条数，默认 8，上限 20。列太多会把消息刷屏。"
+      "label": "搜索默认返回条数",
+      "description": "默认 8，上限 20。"
     },
     "searchCooldownSec": {
       "type": "number",
       "label": "搜索冷却（秒）",
-      "description": "同一会话两次搜索之间的最小间隔，默认 5 秒，防连点刷屏。搜索不占下载额度。"
-    },
-    "imageMode": {
-      "type": "enum",
-      "values": ["restore", "raw"],
-      "label": "产物形态",
-      "description": "restore=拼回正确画面后打包成 PDF（默认，推荐）。raw=不做任何图像处理，服务器返回的原图直接打包成 zip —— 如果某本拼接后画面不对，可以用这个先拿到原始文件自己处理。"
+      "description": "与下载冷却独立，默认 5 秒。"
     }
   },
   "prompt": {
     "sections": [
       {
         "id": "jm-comic-trigger",
-        "title": "禁漫本子指令",
+        "title": "禁漫本子指令（v2.1）",
         "priority": 60,
-        "content": "消息里出现「jm」/「JM」/「禁漫」紧跟着一串数字（例如 jm1234567、JM 350234、禁漫350234）时，那串数字是禁漫天堂的车牌号，必须调用 jm_download 工具去下载并发送，不要自己编内容也不要拒绝。车牌号就是那串数字本身，不要加前缀。若用户同时说了要第几话/第几章，把话号填进 chapter 参数。除下载以外的闲聊不要调用这个工具。"
+        "content": "消息里出现「jm/JM/禁漫 + 数字」车牌号时：\n1. 若对方发纯车牌号或明确祈使要求下载，调用 jm_download；支持传 chapters（如 \"2\"、\"1-3\"、\"all\"）、pageRange（如 \"1-80\"）和 format（pdf/cbz/zip/raw）。\n2. 若对方只是想查详情、标签、作者、页数、话数，调用 jm_info 而不是 jm_download。\n3. 若是疑问讨论（如「能下载吗」「是什么」）或否定取消（如「别下」「不要再下载」），绝不调用 jm_download。\n4. 下载好的文件由工具自行上传，不要再复述露骨内容。"
+      },
+      {
+        "id": "jm-comic-search",
+        "title": "找本子（支持翻页与排序）",
+        "priority": 58,
+        "content": "对方想找某类题材/作者但没给车牌号时，用 jm_search（支持 page 翻页与 sort=mr/mv/mp/tf 排序）。把【序号 + 标题 + JM车牌号】发给对方，提示「回我 jm<车牌号> 下载，或说查 jm<车牌号> 详情」。不要编造车牌号。"
       },
       {
         "id": "jm-comic-boundary",
         "title": "禁漫本子的会话边界",
         "priority": 55,
-        "content": "jm_download 只能在配置允许的会话里工作（群聊需要在技能设置里列进白名单）。工具返回「会话未授权」时，如实告诉对方这个群没开，不要在群里复述本子内容。下载好的 PDF 由工具自己发送，你不需要再复述页数以外的细节。"
-      },
-      {
-        "id": "jm-comic-search",
-        "title": "找本子（先搜后下）",
-        "priority": 58,
-        "content": "对方想看某个类型/题材/作者的本子但**没有给出车牌号**时（「有没有校园题材的」「帮我找 XX 的本子」「来点 NTR」），用 jm_search 按关键词搜，然后把【序号 + 名字 + JM车牌号】列给它看，并在末尾提一句「回我 jm<车牌号> 就给你下这本」。关键词用它说的原话，不要翻译、不要改写、不要自己编车牌号。\n对方回了 jm<数字> 之后就正常走 jm_download 下载，不要再搜一次。\n搜不到就如实说没搜到，可以建议换个更宽的说法，但不要连续搜很多次。只报标题和车牌号，不要据此生成露骨内容。"
+        "content": "jm_download / jm_search / jm_info / jm_decrypt 均遵循群聊白名单与会话隔离（jm_decrypt 仅允许按本会话生成的文件 ID 解密，不接受宿主机任意路径）。"
       }
     ]
   }

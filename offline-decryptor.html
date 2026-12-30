@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JMPACK 离线一键解密器（纯本地 · 零联网）</title>
+  <style>
+    :root { --bg:#0f1218; --card:#171c25; --border:#2c3547; --text:#e6ecf5; --muted:#93a1b8; --accent:#5b8cff; --ok:#30c48d; --err:#f06565; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; padding:20px; background:var(--bg); color:var(--text); font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+    .card { width:100%; max-width:520px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; }
+    h1 { margin:0 0 6px; font-size:19px; }
+    .sub { margin:0 0 18px; color:var(--muted); font-size:13px; }
+    .drop { border:1.5px dashed var(--border); border-radius:10px; padding:24px 16px; text-align:center; background:#1f2633; cursor:pointer; }
+    .drop.over { border-color:var(--accent); }
+    input[type="password"] { width:100%; margin-top:14px; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#1f2633; color:var(--text); font-size:14px; }
+    button { width:100%; margin-top:12px; padding:11px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+    .msg { margin-top:14px; font-size:13px; color:var(--muted); word-break:break-word; }
+    .msg.ok { color:var(--ok); }
+    .msg.err { color:var(--err); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>JMPACK 离线一键解密器</h1>
+    <p class="sub">使用浏览器原生 WebCrypto（PBKDF2-SHA256 + AES-256-GCM）纯本地解密，不上传任何数据，严格校验文件长度与 SHA-256。</p>
+    <div id="drop" class="drop">
+      <p style="margin:0 0 10px">将 <strong>.jmpack</strong> 或伪装后缀加密文件拖到这里，或点击选择</p>
+      <input id="file" type="file">
+    </div>
+    <input id="pwd" type="password" placeholder="输入解密密码">
+    <button id="go">解密并还原正常完整文件</button>
+    <div id="msg" class="msg"></div>
+  </div>
+  <script>
+    const JMPACK_MIN_ITER = 10000;
+    const JMPACK_MAX_ITER = 500000;
+    const JMPACK_MAX_META = 65536;
+    const MAX_OFFLINE_BYTES = 250 * 1024 * 1024;
+    const MAX_OFFLINE_PLAIN_BYTES = 240 * 1024 * 1024;
+
+    let picked = null;
+    const drop = document.getElementById('drop');
+    const fileInput = document.getElementById('file');
+    const pwdInput = document.getElementById('pwd');
+    const msg = document.getElementById('msg');
+    const setMsg = (t, cls = '') => { msg.textContent = t; msg.className = 'msg ' + cls; };
+
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (e) => {
+      e.preventDefault(); drop.classList.remove('over');
+      if (e.dataTransfer.files?.length) { picked = e.dataTransfer.files[0]; setMsg('已选择：' + picked.name); }
+    };
+    fileInput.onchange = () => {
+      if (fileInput.files?.length) { picked = fileInput.files[0]; setMsg('已选择：' + picked.name); }
+    };
+
+    async function sha256Hex(u8) {
+      const d = await crypto.subtle.digest('SHA-256', u8);
+      return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function decryptJmPackOffline(ab, pass, {
+      maxContainerBytes = MAX_OFFLINE_BYTES,
+      maxPlainBytes = MAX_OFFLINE_PLAIN_BYTES
+    } = {}) {
+      const bytes = new Uint8Array(ab);
+      if (bytes.length > maxContainerBytes) {
+        throw new Error(`容器体积（${bytes.length}B）超过浏览器安全上限（${maxContainerBytes}B）`);
+      }
+      if (bytes.length < 58 || String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'JMPK') {
+        throw new Error('不是有效的 JMPACK 容器（如果是口令加密 ZIP，请用解压软件或 Web 控制台解密）');
+      }
+      const view = new DataView(ab);
+      const version = bytes[4];
+      const flags = bytes[5];
+      if (version !== 1 || flags !== 1) {
+        throw new Error(`不支持的 JMPACK 版本或算法标志（v=${version}, f=${flags}）`);
+      }
+      const iterations = view.getUint32(6, false);
+      if (iterations < JMPACK_MIN_ITER || iterations > JMPACK_MAX_ITER) {
+        throw new Error(`异常的 PBKDF2 迭代次数：${iterations}`);
+      }
+      const salt = bytes.slice(10, 26);
+      const iv = bytes.slice(26, 38);
+      const tag = bytes.slice(38, 54);
+      const aad = bytes.slice(0, 38);
+      const ct = bytes.slice(54);
+      const combined = new Uint8Array(ct.length + tag.length);
+      combined.set(ct, 0); combined.set(tag, ct.length);
+
+      const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+        baseKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+      );
+      let inner;
+      try {
+        inner = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, key, combined);
+      } catch {
+        throw new Error('密码错误或容器已被篡改损坏');
+      }
+      const innerBytes = new Uint8Array(inner);
+      if (innerBytes.length < 4) throw new Error('容器内部数据损坏');
+      const metaLen = new DataView(inner).getUint32(0, false);
+      if (metaLen <= 0 || metaLen > JMPACK_MAX_META || (4 + metaLen) > innerBytes.length) {
+        throw new Error('容器元数据边界损坏');
+      }
+      // L1：切片复制前显式校验真实明文体积 <= maxPlainBytes（默认 240 MiB，与 Node 端对齐）
+      const plainLen = innerBytes.length - (4 + metaLen);
+      if (plainLen <= 0) throw new Error('容器内无有效文件数据');
+      if (plainLen > maxPlainBytes) {
+        throw new Error(`解密后明文体积（${plainLen}B）超过安全上限（${maxPlainBytes}B）`);
+      }
+      const meta = JSON.parse(new TextDecoder().decode(innerBytes.slice(4, 4 + metaLen)));
+      if (!meta || typeof meta.fileName !== 'string' || !meta.fileName.trim()) {
+        throw new Error('容器元数据缺少原文件名');
+      }
+      if (!Number.isInteger(meta.size) || meta.size !== plainLen || meta.size > maxPlainBytes) {
+        throw new Error(`解密后文件长度不一致或超限（期望 ${meta.size}B，实际 ${plainLen}B，上限 ${maxPlainBytes}B）`);
+      }
+      const fileBytes = innerBytes.slice(4 + metaLen);
+      if (typeof meta.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(meta.sha256)) {
+        throw new Error('容器元数据缺少合法 SHA-256 摘要');
+      }
+      const hash = await sha256Hex(fileBytes);
+      if (hash !== meta.sha256.toLowerCase()) throw new Error('SHA-256 完整性校验失败');
+      return { fileName: meta.fileName, mimeType: meta.mimeType, fileBytes, hash };
+    }
+
+    document.getElementById('go').onclick = async () => {
+      const f = picked || fileInput.files?.[0];
+      const pass = pwdInput.value;
+      if (!f) return setMsg('请先选择加密文件', 'err');
+      if (!pass) return setMsg('请输入解密密码', 'err');
+      if (f.size > MAX_OFFLINE_BYTES) return setMsg('文件超过浏览器单文件解密上限（250 MB），请改用本地 CLI 解密', 'err');
+      setMsg('正在校验文件头并派生密钥…');
+      try {
+        const ab = await f.arrayBuffer();
+        const res = await decryptJmPackOffline(ab, pass);
+        const blob = new Blob([res.fileBytes], { type: res.mimeType || 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url; a.download = res.fileName; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        setMsg(`解密成功：${res.fileName}（${(res.fileBytes.length / 1048576).toFixed(2)} MB，AES-GCM 认证 + 长度 + SHA-256 校验通过）`, 'ok');
+      } catch (err) {
+        setMsg('解密失败：' + (err?.message || '密码错误或文件已损坏'), 'err');
+      }
+    };
+  </script>
+</body>
+</html>

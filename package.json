@@ -1,11 +1,11 @@
 {
   "name": "qq-agent-jm-comic",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "QQ Agent 技能：按 JM 车牌号下载禁漫本子、还原分段打乱的图片、打包成 PDF 发到聊天。",
+  "description": "QQ Agent v0.3.1+ 技能：按 JM 车牌号搜索、查详情与下载禁漫本子，AES-256-GCM 加密中转、精确还原分段图片、自适应降质分卷输出 PDF/CBZ/ZIP。",
   "type": "module",
   "scripts": {
-    "test": "node test/jm-comic-test.mjs"
+    "test": "echo \"See jm-comic-studio test/jm-comic.test.mjs for the full 43-group regression suite.\""
   },
   "dependencies": {
     "sharp": "^0.33.5"
@@ -18,6 +18,9 @@
     "qq-agent",
     "skill",
     "jmcomic",
-    "doujin"
+    "doujin",
+    "pdf",
+    "cbz",
+    "aes-256-gcm"
   ]
 }
