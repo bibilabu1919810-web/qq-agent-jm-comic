@@ -1,5 +1,11 @@
 # 更新日志（CHANGELOG）
 
+## v1.2.1（2026-12-30）— QQ Agent 0.5 发送通道兼容修复
+
+- **修复 QQ Agent 0.5.x 无法发送文件**：v1.2.0 的 `sendFile` 只调用 0.4 的 `ctx.onebot.call`，而 0.5 执行上下文改为 `ctx.send.sendSegments`，导致 `upload_group_file: Cannot read properties of undefined (reading 'call')`。现在优先走 0.5 受控发送队列的 `file` 消息段（保留限频/去重/留档），并依次兜底 `ctx.sender.sendMedia`、0.4 `ctx.onebot` 原生上传与 `sendSegments`。
+- 兼容 0.5 发送回执 `ok:false` 判定，不把部分失败当成功。
+- 其余 v1.2.0 功能不变。
+
 ## v1.2.0（2026-12-30）— 审计加固正式发布版
 
 基于原项目 [qq-agent-jm-comic](https://github.com/bibilabu1919810-web/qq-agent-jm-comic) `v1.1.0` 全面重构与 7 轮独立只读审计整改，零 Critical / High / Medium 遗留问题。

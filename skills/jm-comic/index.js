@@ -200,32 +200,64 @@ export function toFileUri(input) {
   return unc ? `file://${encoded}` : `file:///${encoded}`;
 }
 
+/** 解析可用的发送通道：0.5 是 ctx.send 服务对象；0.4 兼容层是 ctx.sender。 */
+function resolveSend(ctx) {
+  const svc = ctx && ctx.send;
+  if (svc && typeof svc.sendSegments === 'function') return (key, segments, options) => svc.sendSegments(key, segments, options);
+  if (typeof svc === 'function') return (key, segments, options) => svc(key, segments, options);
+  const legacy = ctx && ctx.sender;
+  if (legacy && typeof legacy.sendMedia === 'function') return (key, segments, options) => legacy.sendMedia(key, segments, options);
+  if (legacy && typeof legacy.sendSegments === 'function') return (key, segments, options) => legacy.sendSegments(key, segments, options);
+  return null;
+}
+
 export async function sendFile(ctx, filePath, fileName) {
   const kind = ctx.kind === 'private' ? 'private' : 'group';
   const id = Number(ctx.chatId);
   const errors = [];
+  const segments = [{ type: 'file', data: { file: toFileUri(filePath), name: fileName } }];
 
-  const action = kind === 'private' ? 'upload_private_file' : 'upload_group_file';
-  const params = kind === 'private'
-    ? { user_id: id, file: filePath, name: fileName }
-    : { group_id: id, file: filePath, name: fileName };
-
-  try {
-    const r = await ctx.onebot.call(action, params);
-    return { ok: true, via: action, fileId: r?.file_id ?? null };
-  } catch (e) {
-    errors.push(`${action}: ${e?.message ?? e}`);
+  // 0.5：文件段直接走受控发送队列（transport 的 segmentSupport 含 file:true）。
+  const send = resolveSend(ctx);
+  if (send) {
+    try {
+      const receipt = await send(ctx.chatKey, segments, { source: 'jm-comic' });
+      if (receipt && receipt.ok === false) {
+        const failed = Array.isArray(receipt.failed) && receipt.failed.length
+          ? receipt.failed.map((x) => x?.error || x?.text || JSON.stringify(x)).join('；')
+          : JSON.stringify(receipt).slice(0, 300);
+        errors.push(`file 段: ${failed}`);
+      } else {
+        return { ok: true, via: 'file-segment', fileId: null };
+      }
+    } catch (e) {
+      errors.push(`file 段: ${e?.message ?? e}`);
+    }
+  } else {
+    errors.push('宿主没有提供发送通道（ctx.send / ctx.sender 都不可用）');
   }
 
-  try {
-    const msgAction = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
-    const msgParams = kind === 'private'
-      ? { user_id: id, message: [{ type: 'file', data: { file: toFileUri(filePath), name: fileName } }] }
-      : { group_id: id, message: [{ type: 'file', data: { file: toFileUri(filePath), name: fileName } }] };
-    await ctx.onebot.call(msgAction, msgParams);
-    return { ok: true, via: msgAction, fileId: null };
-  } catch (e) {
-    errors.push(`file 消息段: ${e?.message ?? e}`);
+  // 0.4 / 直调环境兜底：OneBot 原生上传接口
+  if (ctx.onebot && typeof ctx.onebot.call === 'function') {
+    const action = kind === 'private' ? 'upload_private_file' : 'upload_group_file';
+    const params = kind === 'private'
+      ? { user_id: id, file: filePath, name: fileName }
+      : { group_id: id, file: filePath, name: fileName };
+    try {
+      const r = await ctx.onebot.call(action, params);
+      return { ok: true, via: action, fileId: r?.file_id ?? null };
+    } catch (e) {
+      errors.push(`${action}: ${e?.message ?? e}`);
+    }
+  }
+
+  if (ctx.onebot && typeof ctx.onebot.sendSegments === 'function') {
+    try {
+      await ctx.onebot.sendSegments(kind, id, segments);
+      return { ok: true, via: 'file-segment', fileId: null };
+    } catch (e) {
+      errors.push(`file 段(onebot): ${e?.message ?? e}`);
+    }
   }
 
   return { ok: false, via: null, errors };

@@ -1,7 +1,7 @@
 {
   "id": "jm-comic",
   "name": "JM 本子（加密中转强化版）",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "apiVersion": 1,
   "category": "media",
   "description": "按 JM 车牌号搜索、查详情与下载本子：AES-256-GCM 加密中转拉图 → 验签解密精确还原 → 自动降质分卷输出完整 PDF/CBZ/ZIP（支持可选防风控包装与会话隔离一键解密）。",
