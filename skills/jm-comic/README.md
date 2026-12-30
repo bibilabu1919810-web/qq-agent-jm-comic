@@ -1,4 +1,4 @@
-# JM 本子技能 v1.2.1（QQ Agent 强化版）
+# JM 本子技能 v1.2.2（QQ Agent 强化版）
 
 本技能由 `jm-comic-studio` 核心引擎驱动，针对 `qq-agent-jm-comic` v1.1.0 做了全面缺陷修复、安全审计加固与功能升级（7 轮独立只读审计收口）：
 

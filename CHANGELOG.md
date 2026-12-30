@@ -1,5 +1,11 @@
 # 更新日志（CHANGELOG）
 
+## v1.2.2（2026-12-30）— QQ Agent 0.5 权限声明修复
+
+- **修复发送时报「插件未声明权限：qq.send」**：`skill.json` 补回 `permissions: ["qq.send"]`，`jm_download` / `jm_decrypt` 两个会外发文件的工具补上 `scopes: ["qq.send"]`（0.5.1 宿主权限声明；旧本地 v1.0.0 有，v1.2.0 重写清单时遗漏）。
+- 配合 v1.2.1 的 `ctx.send.sendSegments` 发送通道，QQ Agent 0.5.x 可正常把文件发到群聊/私聊。
+- 其余功能不变。
+
 ## v1.2.1（2026-12-30）— QQ Agent 0.5 发送通道兼容修复
 
 - **修复 QQ Agent 0.5.x 无法发送文件**：v1.2.0 的 `sendFile` 只调用 0.4 的 `ctx.onebot.call`，而 0.5 执行上下文改为 `ctx.send.sendSegments`，导致 `upload_group_file: Cannot read properties of undefined (reading 'call')`。现在优先走 0.5 受控发送队列的 `file` 消息段（保留限频/去重/留档），并依次兜底 `ctx.sender.sendMedia`、0.4 `ctx.onebot` 原生上传与 `sendSegments`。

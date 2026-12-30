@@ -305,6 +305,7 @@ export function setupDownloadTool(api) {
       + '支持多话（chapters 如 "1-3" / "all"）和页码区间（pageRange 如 "1-80"）。',
     category: 'media',
     icon: '📚',
+    scopes: ['qq.send'],
     parameters: {
       type: 'object',
       properties: {
@@ -541,6 +542,7 @@ export function setupDecryptTool(api) {
     description: '按本会话下载受保护产物时返回的 fileId（如 jmf_xxx）与密码进行验签解密；严格按会话隔离，不接受任意宿主机路径。',
     category: 'media',
     icon: '🔓',
+    scopes: ['qq.send'],
     parameters: {
       type: 'object',
       properties: {

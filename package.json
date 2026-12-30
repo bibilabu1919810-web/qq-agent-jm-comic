@@ -1,6 +1,6 @@
 {
   "name": "qq-agent-jm-comic",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "description": "QQ Agent v0.3.1+ 技能：按 JM 车牌号搜索、查详情与下载禁漫本子，AES-256-GCM 加密中转、精确还原分段图片、自适应降质分卷输出 PDF/CBZ/ZIP。",
   "type": "module",
